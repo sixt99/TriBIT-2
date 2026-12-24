@@ -63,6 +63,18 @@ if __name__ == "__main__":
     check("local groups", 20001, local)
     # Large gap between the last useful candidate and the end of row 1.
     check("short column", 513, [(1, b) for b in range(2, 514)] + [(2, 33), (2, 34)])
+    # Exercise multiple MMA iterations, partially filled warps, and both
+    # sparse and directly indexed masks after vertex reordering.
+    mixed = list(combinations(range(1, 150), 2))
+    mixed += [(a, b) for a in range(1, 150, 7) for b in range(150, 1024, 19)]
+    rng.shuffle(mixed)
+    check("mixed mask lookups", 1024, mixed + [(b, a) for a, b in mixed[::5]])
+    # Repeated keys and destination IDs crossing the packed sort bit widths.
+    for bits in (5, 8, 16, 24, 31):
+        ids = [1, 2, 31, 32, 2**bits - 1, 2**bits, 2**bits + 1]
+        edges = list(combinations(sorted(set(ids)), 2))
+        rng.shuffle(edges)
+        check(f"packed {bits + 1} bits", 2**bits + 1, edges + edges[:5])
     high = 2**32 - 32
     check("high IDs", high, list(combinations([1, 2**31 + 1, high - 32, high], 2)))
     check("parallel input", 128, list(combinations(range(1, 65), 2)), repeats=600)

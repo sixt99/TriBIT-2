@@ -72,7 +72,9 @@ The single-GPU executable reads a seekable Matrix Market file using up to 16 CPU
 
 The single-GPU code extends [TriBIT Algorithms 1–3](https://arxiv.org/html/2612.11591v1) with adaptive vertex ordering. It samples up to 65,536 input entries on the GPU. For skewed graphs it ranks vertices or whole 32-vertex groups by approximate degree. Other graphs retain the input order. The permutation preserves the undirected triangle count. Duplicate entries may influence the order but are removed before counting.
 
-The reported preprocessing time includes sampling, relabeling, and index construction. Per-vertex ordering uses an additional 32-bit offset per compressed lower-matrix slice plus a sentinel to narrow searches. The Tensor Core kernel verifies exact row IDs. The ordering heuristics can change block counts, memory use, and timing relative to the published implementation.
+Preprocessing includes sampling, relabeling, sorting, and index construction. The first sort groups lower-matrix entries and duplicates together. A stable sort by source alone then gives sorted upper rows. Per-vertex ordering uses one extra 32-bit word per compressed lower slice during counting. The index stores exact masks for the highest vertex IDs and bucket boundaries for the rest. Sparse lookups verify row IDs.
+
+Each warp processes one upper mask with per-vertex ordering or four masks with the other orderings. The binary Tensor Core instruction consumes register operands. The kernel time includes reducing the partial triangle counts. These changes affect block counts, memory use, and timing relative to the published implementation.
 
 After `make single`, run `python3 tests/single_gpu.py` on a GPU node to compare small graphs against a CPU triangle counter and check input boundaries.
 
