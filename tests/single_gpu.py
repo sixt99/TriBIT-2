@@ -62,6 +62,15 @@ if __name__ == "__main__":
     # More vertices than entries disables the resident input copy.
     # The tiled kernel still needs its index after early deduplication.
     check("nonresident rectangles", 8193, tiled + tiled[::5])
+    # Cross 128- and 256-bit strip boundaries, including a partial final
+    # strip. Sorted edges favor four words. Shuffling breaks adjacency
+    # locality while preserving the graph and its eight-word intersections.
+    pack_rng = random.Random(127)
+    packed = [(i, k) for i in range(1, 530) for k in range(i + 1, 530)
+              if pack_rng.random() < (0.50 if i <= 192 else 0.08)]
+    check("packed strips, ordered", 529, packed)
+    pack_rng.shuffle(packed)
+    check("packed strips, shuffled", 529, packed + [(b, a) for a, b in packed[::11]])
     # More than 32K unique edges, with empty source groups and a partial
     # group. The segmented sort must preserve destination order within a row.
     clique = list(combinations([*range(1, 134), *range(514, 649)], 2))
