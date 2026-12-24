@@ -70,6 +70,10 @@ singularity exec --nv tribit.sif /app/./tribit -i wiki-Vote.mtx
 
 The single-GPU executable reads a seekable Matrix Market file using up to 16 CPU workers, limited by CPU affinity and file size. The reported preprocessing and kernel times exclude file loading, host-to-device transfers and warmup. Use `time ./tribit -i wiki-Vote.mtx` to measure the full run.
 
+The single-GPU code extends [TriBIT Algorithms 1–3](https://arxiv.org/html/2612.11591v1) with adaptive vertex ordering. It samples up to 65,536 input entries on the GPU. For skewed graphs it ranks vertices or whole 32-vertex groups by approximate degree. Other graphs retain the input order. The permutation preserves the undirected triangle count. Duplicate entries may influence the order but are removed before counting.
+
+The reported preprocessing time includes sampling, relabeling, and index construction. Per-vertex ordering uses an additional 32-bit offset per compressed lower-matrix slice plus a sentinel to narrow searches. The Tensor Core kernel verifies exact row IDs. The ordering heuristics can change block counts, memory use, and timing relative to the published implementation.
+
 After `make single`, run `python3 tests/single_gpu.py` on a GPU node to compare small graphs against a CPU triangle counter and check input boundaries.
 
 ## 5. Run Multi-GPU TriBIT

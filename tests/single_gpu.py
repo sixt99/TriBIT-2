@@ -52,6 +52,17 @@ if __name__ == "__main__":
     for n in (31, 32, 33, 65, 256, 1025):
         edges = [(rng.randint(1, n), rng.randint(1, n)) for _ in range(12 * n)]
         check(f"random {n}", n, edges)
+    # A skewed graph with long gaps exercises per-vertex ranking, the
+    # lower-column index, and duplicate edges in both orientations.
+    hubs = [(a, b) for a in range(1, 21) for b in range(1025, 2049)]
+    rng.shuffle(hubs)
+    check("skewed", 2048, hubs + [(b, a) for a, b in hubs[::3]] + [(1, 2), (1025, 1026)])
+    # Keep nearby IDs in 32-vertex groups, including the last partial group.
+    local = list(combinations(range(1, 210), 2))
+    local += [(a, b) for a in range(1, 65) for b in (16385, 16417, 20001)]
+    check("local groups", 20001, local)
+    # Large gap between the last useful candidate and the end of row 1.
+    check("short column", 513, [(1, b) for b in range(2, 514)] + [(2, 33), (2, 34)])
     high = 2**32 - 32
     check("high IDs", high, list(combinations([1, 2**31 + 1, high - 32, high], 2)))
     check("parallel input", 128, list(combinations(range(1, 65), 2)), repeats=600)

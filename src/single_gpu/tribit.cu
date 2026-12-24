@@ -2,8 +2,7 @@
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
 #include <cub/version.cuh>
-#include <thrust/copy.h>
-#include <thrust/execution_policy.h>
+#include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/version.h>
 #include <unistd.h>
@@ -81,16 +80,6 @@ void print_last_cuda_error(const char* file, int line, const char* func) {
 }
 
 template <typename in_T, typename out_T>
-void exclusive_sum(in_T vector, out_T output, Count size) {
-  void* d_temp_storage = nullptr;
-  size_t temp_storage_bytes = 0;
-  cub::DeviceScan::ExclusiveSum(d_temp_storage, temp_storage_bytes, vector, output, size);
-  device_alloc(&d_temp_storage, temp_storage_bytes);
-  cub::DeviceScan::ExclusiveSum(d_temp_storage, temp_storage_bytes, vector, output, size);
-  device_free(d_temp_storage);
-}
-
-template <typename in_T, typename out_T>
 void inclusive_sum(in_T vector, out_T output, Count size) {
   void* d_temp_storage = nullptr;
   size_t temp_storage_bytes = 0;
@@ -98,24 +87,6 @@ void inclusive_sum(in_T vector, out_T output, Count size) {
   device_alloc(&d_temp_storage, temp_storage_bytes);
   cub::DeviceScan::InclusiveSum(d_temp_storage, temp_storage_bytes, vector, output, size);
   device_free(d_temp_storage);
-}
-
-template <typename T>
-__global__ void finalize_sum(T* output, T* last, Count size) {
-  if (threadIdx.x == 0 && blockIdx.x == 0) output[size] = output[size - 1] + last[0];
-}
-
-// Output will be "0,inclusive_sum", so output should have size+1
-// Safe for in-place operations
-template <typename in_T, typename out_T>
-// vector can be an ITERATOR or a pointer. output will always be a pointer
-void complete_sum(in_T vector, out_T* output, Count size) {
-  out_T* d_last;
-  device_alloc(&d_last, sizeof(out_T));
-  thrust::copy_n(thrust::device, vector + size - 1, 1, d_last);  // Works for pointer and also iterator
-  exclusive_sum(vector, output, size);
-  finalize_sum<<<1, 1>>>(output, d_last, size);
-  device_free(d_last);
 }
 
 template <typename in_T, typename out_T, typename mask_T>
@@ -145,9 +116,26 @@ Count device_select_flagged(in_T d_in, out_T d_out, mask_T d_mask, Count size) {
   return h_count;
 }
 
+// Within each column, split the remaining vertex range into sorted buckets.
+__device__ Count bucket(Vertex id, Vertex col, Count first, Count last, Vertex n) {
+  const Vertex base = col << 5;
+  // Every row in this column lies in [base, n). Normalize that interval
+  // with a power-of-two shift. The monotone map preserves sorted runs,
+  // and the high product always lies in [0, last - first).
+  return first + __umulhi((id - base) << __clz(n - base), last - first);
+}
+
+__global__ void index_lower(const GlobalIndex* keys, const Count* ptr, Count* directory, Count size, Vertex n) {
+  const Count i = thread_index();
+  if (i >= size) return;
+  const GlobalIndex key = keys[i];
+  const Vertex col = key >> 32;
+  atomicAdd(directory + bucket(static_cast<Vertex>(key), col, ptr[col], ptr[col + 1], n), 1);
+}
+
 __device__ Mask lookup_lower(Vertex row, Count begin, Count end, const Vertex* rows, const Mask* masks) {
-  if (begin == end || row > rows[end - 1]) return 0;
-  // Use a uniform step count for the active lanes in each column.
+  if (begin == end) return 0;
+  // Narrow the sorted range, then verify the exact row even for a one-entry bucket.
   Count at = begin;
   for (Count span = end - begin; span > 1; span = (span + 1) / 2) {
     const Count mid = at + span / 2;
@@ -438,15 +426,6 @@ __global__ void unpack_lower(const GlobalIndex* keys, Vertex* rows, Count* histo
   atomicAdd(&histogram[key >> 32], 1);
 }
 
-struct UpperRow {
-  __device__ Vertex operator()(GlobalIndex x) const { return x >> 27; }
-};
-
-__global__ void unpack_upper(const GlobalIndex* keys, Vertex* cols, Count size) {
-  const Count idx = thread_index();
-  if (idx < size) cols[idx] = keys[idx] & ((1u << 27) - 1);
-}
-
 // Every mask contributes at least one warp. Sampling the prefix sum every
 // 32 warps bounds each inverse lookup to 32 adjacent masks (one warp load).
 __global__ void sample_rows(const WarpCount* offsets, Count size, Count* samples, Count n) {
@@ -461,11 +440,12 @@ struct alignas(16) MaskWork {
   Count begin, end;
 };
 
+template <bool indexed>
 __global__ void compute_binary_popcount_mma_9(
     const MaskWork* work, const Mask* d_mask_l, const Vertex* d_col_id_l,
     const Count* d_set_ptr_l, const Vertex* d_idxs, TriangleCount* d_result,
     Count compressed_size_u, const WarpCount* d_n_blocks_per_row, WarpCount total_num_warps,
-    const Count* samples) {
+    const Count* samples, const Count* directory, Vertex n) {
   const WarpCount real_idx = 4 * WarpCount{blockIdx.x} + threadIdx.y;
   const WarpCount idx = min(real_idx, total_num_warps - 1);
   const Count base = samples[idx / 32];
@@ -491,7 +471,14 @@ __global__ void compute_binary_popcount_mma_9(
   if (task.begin <= idxx && idxx < task.end && real_idx == idx) {
     const Vertex id = d_idxs[idxx];
     const Vertex c = task.column;
-    value = lookup_lower(id, d_set_ptr_l[c], d_set_ptr_l[c + 1], d_col_id_l, d_mask_l);
+    const Count first = d_set_ptr_l[c], last = d_set_ptr_l[c + 1];
+    if constexpr (!indexed) {
+      if (first < last && id <= d_col_id_l[last - 1])
+        value = lookup_lower(id, first, last, d_col_id_l, d_mask_l);
+    } else if (first < last) {
+      const Count b = bucket(id, c, first, last, n);
+      value = lookup_lower(id, directory[b], directory[b + 1], d_col_id_l, d_mask_l);
+    }
   }
   dB[unrolled_id] = value;
   __syncthreads();
@@ -517,7 +504,7 @@ __global__ void compute_binary_popcount_mma_9(
   if (threadIdx.y == 0) {
     uint32_t val = dD[threadIdx.x % 8 + (threadIdx.x / 8) * 64];
     val = __reduce_add_sync(0xffffffff, val);
-    if (threadIdx.x == 0) {
+    if (threadIdx.x == 0 && val != 0) {
       atomicAdd(d_result, static_cast<TriangleCount>(val));
     }
   }
@@ -538,45 +525,59 @@ __global__ void flag_non_singletons(const PackedEdge* d_in, out_T* d_mask, const
   }
 }
 
-template <typename T>
-__host__ Count run_length_encode(T d_input, Count*& d_counts_out, const Count size) {
-  void* d_temp_storage = nullptr;
-  size_t temp_storage_bytes = 0;
-  Vertex* d_unique_temp;
-  Count* d_num_runs_temp;
-  device_alloc(&d_unique_temp, size * sizeof(Vertex));
-  device_alloc(&d_num_runs_temp, sizeof(Count));
-  cub::DeviceRunLengthEncode::Encode(d_temp_storage, temp_storage_bytes, d_input, d_unique_temp, d_counts_out,
-                                     d_num_runs_temp, size);
-  device_alloc(&d_temp_storage, temp_storage_bytes);
-  cub::DeviceRunLengthEncode::Encode(d_temp_storage, temp_storage_bytes, d_input, d_unique_temp, d_counts_out,
-                                     d_num_runs_temp, size);
-  Count num_runs;
-  cudaMemcpy(&num_runs, d_num_runs_temp, sizeof(Count), cudaMemcpyDeviceToHost);
-  device_free(d_temp_storage);
-  device_free(d_unique_temp);
-  device_free(d_num_runs_temp);
-  return num_runs;
-}
+// Read compressed keys backwards. Mark the last slice of each row with its
+// exclusive neighbor offset. A prefix minimum propagates it to earlier slices.
+struct RowBoundary {
+  const GlobalIndex* keys;
+  const Count* ends;
+  Count size;
 
-__global__ void gather_popc_array(Count* popc_array, WarpCount* popc_long, Count* d_set_ptr_u, Count size) {
-  const Count idx = thread_index();
-  if (idx < size) {
-    popc_array[idx] = static_cast<Count>(popc_long[d_set_ptr_u[idx]]);
+  __device__ Count operator()(Count reverse_idx) const {
+    const Count i = size - 1 - reverse_idx;
+    return i + 1 == size || (keys[i] >> 27) != (keys[i + 1] >> 27) ? ends[i] : UINT32_MAX;
   }
+};
+
+void scan_row_ends(RowBoundary boundary, Count* reversed) {
+  auto input = thrust::make_transform_iterator(thrust::make_counting_iterator(0u), boundary);
+  void* temp = nullptr;
+  size_t bytes = 0;
+  cub::DeviceScan::InclusiveScan(temp, bytes, input, reversed, cub::Min{}, boundary.size);
+  device_alloc(&temp, bytes);
+  cub::DeviceScan::InclusiveScan(temp, bytes, input, reversed, cub::Min{}, boundary.size);
+  device_free(temp);
 }
 
-__global__ void build_work(WarpCount* offsets, const Count* row_ptr, const Count* row_end,
-                           Count num_rows, const Mask* masks, const Vertex* columns, MaskWork* work, Count size) {
+__global__ void build_work(WarpCount* offsets, const Count* ends, const Count* reversed,
+                           const Mask* masks, const GlobalIndex* keys, MaskWork* work, Count size,
+                           const Count* lower_ptr, const Vertex* lower_rows, const Vertex* neighbors) {
   const Count idx = thread_index();
   if (idx >= size) return;
-  const Count i = binary_search_bounds(0u, num_rows, row_ptr, idx);
-  // Earlier groups contain smaller IDs, so they cannot close a triangle
-  // with an edge from this mask. Keep only the suffix starting at this group.
-  const Count begin = static_cast<Count>(offsets[idx]);
-  const Count end = row_end[i + 1];
-  work[idx] = {masks[idx], columns[idx], begin, end};
-  offsets[idx] = (end - begin + 31) / 32;
+  const Vertex col = keys[idx] & ((1u << 27) - 1);
+  // A triangle needs i < j < k. The first neighbor of this slice cannot be k.
+  const Count begin = (idx == 0 ? 0 : ends[idx - 1]) + 1;
+  Count end = reversed[size - 1 - idx];
+  // Only pay for the upper bound when it could save a whole warp.
+  if (end - begin > 32) {
+    const Count first = lower_ptr[col], last = lower_ptr[col + 1];
+    if (first == last) {
+      end = begin;
+    } else {
+      const Vertex limit = lower_rows[last - 1];
+      if (neighbors[end - 1] > limit) {
+        Count lo = begin, hi = end;
+        while (lo < hi) {
+          const Count mid = lo + (hi - lo) / 2;
+          if (neighbors[mid] <= limit) lo = mid + 1;
+          else hi = mid;
+        }
+        end = lo;
+      }
+    }
+  }
+  work[idx] = {masks[idx], col, begin, end};
+  // The sampled warp lookup requires a strictly increasing prefix sum.
+  offsets[idx + 1] = max(1u, (end - begin + 31) / 32);
 }
 
 void print_summary(const Config& config, uint64_t total_num_blocks, float ms_preprocessing, float ms,
@@ -592,6 +593,144 @@ void print_summary(const Config& config, uint64_t total_num_blocks, float ms_pre
       "Triangles          : %llu\n"
       "============================================================\n",
       config.input_file.c_str(), total_num_blocks, ms_preprocessing, ms, triangle_count);
+}
+
+enum class Ordering { original, slices, vertices };
+
+// Use a bounded sample of raw edges. Degree estimates affect scheduling only:
+// reversing or duplicating edges never changes the later simple graph.
+constexpr Count sample_limit = 65536;
+constexpr Count max_bins = 8192;
+
+__global__ void sample_endpoints(const PackedEdge* edges, Count size, Count n, Count bins,
+                                 Count samples, Count* histogram) {
+  const Count i = thread_index();
+  if (i >= samples) return;
+  const Count pos = uint64_t{i} * size / samples;
+  const PackedEdge edge = edges[pos];
+  const Vertex a = edge >> 32, b = static_cast<Vertex>(edge);
+  atomicAdd(histogram + (uint64_t{a} * bins) / n, 1u);
+  atomicAdd(histogram + (uint64_t{b} * bins) / n, 1u);
+  if (b - a < 1024) atomicAdd(histogram + bins, 1u);
+  // Adjacent edges sharing an upper or lower bitmap indicate existing locality.
+  if (pos + 1 < size) {
+    const PackedEdge delta = edge ^ edges[pos + 1];
+    if ((delta >> 5) == 0 || (delta & ~(PackedEdge{31} << 32)) == 0)
+      atomicAdd(histogram + bins + 1, 1u);
+  }
+}
+
+// Compare the number of same-bin endpoint pairs to its expectation under
+// uniform IDs. The two extra counters measure short edges and adjacent
+// edges sharing a bitmap. These thresholds are performance heuristics.
+__global__ void choose_order(const Count* histogram, Count bins, Count samples, Vertex n, Ordering* result) {
+  using Sum = cub::BlockReduce<uint64_t, 256>;
+  __shared__ typename Sum::TempStorage storage;
+  uint64_t pairs = 0;
+  for (Count i = threadIdx.x; i < bins; i += blockDim.x) {
+    const uint64_t f = histogram[i];
+    pairs += f * (f - 1);
+  }
+  pairs = Sum(storage).Sum(pairs);
+  if (threadIdx.x == 0) {
+    const double endpoints = 2.0 * samples;
+    const double width = n / bins;
+    const double uniform = (bins * width * width + (n % bins) * (2 * width + 1)) / (double(n) * n);
+    const double skew = double(pairs) / (endpoints * (endpoints - 1) * uniform);
+    if (skew < 1.05 || (histogram[bins + 1] > samples / 2 && histogram[bins] < samples / 8))
+      *result = Ordering::original;
+    else if (n >= 16384 && histogram[bins] * 8 >= samples)
+      *result = Ordering::slices;
+    else
+      *result = Ordering::vertices;
+  }
+}
+
+Ordering select_order(const PackedEdge* edges, Count size) {
+  if (N > size || size < 4096) return Ordering::original;
+  const Count samples = std::min(size, sample_limit);
+  const Count bins = std::min(N, max_bins);
+  Count* histogram;
+  Ordering* result;
+  device_alloc(&histogram, (bins + 2) * sizeof(Count));
+  device_alloc(&result, sizeof(Ordering));
+  cudaMemset(histogram, 0, (bins + 2) * sizeof(Count));
+  sample_endpoints<<<blocks(samples, 256), 256>>>(edges, size, N, bins, samples, histogram);
+  choose_order<<<1, 256>>>(histogram, bins, samples, N, result);
+  Ordering ordering;
+  const auto status = cudaMemcpy(&ordering, result, sizeof(ordering), cudaMemcpyDeviceToHost);
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  device_free(result);
+  device_free(histogram);
+  return ordering;
+}
+
+__device__ void add_degree(Count* degree, Vertex v) {
+  const unsigned peers = __match_any_sync(__activemask(), v);
+  if (threadIdx.x % 32 == __ffs(peers) - 1) atomicAdd(degree + v, __popc(peers));
+}
+
+__global__ void degrees(const PackedEdge* edges, Count size, Count* degree, unsigned shift) {
+  const Count i = thread_index();
+  if (i >= size) return;
+  const PackedEdge edge = edges[i];
+  add_degree(degree, (edge >> 32) >> shift);
+  add_degree(degree, static_cast<Vertex>(edge) >> shift);
+}
+
+__global__ void bucket_degree(Count* degree, Vertex* ids, Count n, unsigned shift) {
+  const Count i = thread_index();
+  if (i >= n) return;
+  ids[i] = i;
+  const unsigned bits = 32 - __clz(degree[i]);
+  // Six radix bits suffice. Keep wider bins for whole slices to preserve locality.
+  degree[i] = (shift || bits < 2) ? bits : 2 * bits - 2 + ((degree[i] >> (bits - 2)) & 1);
+}
+
+__global__ void invert(const Vertex* ids, Vertex* rank, Count n) {
+  const Count i = thread_index();
+  if (i < n) rank[ids[i]] = i;
+}
+
+__global__ void relabel(PackedEdge* edges, Count size, const Vertex* rank, unsigned shift) {
+  const Count i = thread_index();
+  if (i >= size) return;
+  const PackedEdge edge = edges[i];
+  const Vertex a = edge >> 32, b = static_cast<Vertex>(edge);
+  const Vertex mask = (1u << shift) - 1;
+  const Vertex x = (rank[a >> shift] << shift) | (a & mask);
+  const Vertex y = (rank[b >> shift] << shift) | (b & mask);
+  edges[i] = (PackedEdge{min(x, y)} << 32) | max(x, y);
+}
+
+// Assign low IDs to low-degree vertices so hubs have fewer outgoing
+// neighbors in U. Stable sorting preserves input ID order inside each bin.
+// Relabeling whole slices leaves the five within-slice bits unchanged.
+void orient(PackedEdge* edges, Count size, Ordering ordering) {
+  if (ordering == Ordering::original) return;
+  const unsigned shift = ordering == Ordering::slices ? 5 : 0;
+  const Count groups = N >> shift;
+  Count *degree, *sorted;
+  Vertex *ids, *order;
+  device_alloc(&degree, groups * sizeof(Count));
+  device_alloc(&sorted, groups * sizeof(Count));
+  device_alloc(&ids, groups * sizeof(Vertex));
+  device_alloc(&order, groups * sizeof(Vertex));
+  cudaMemset(degree, 0, groups * sizeof(Count));
+  degrees<<<blocks(size, 256), 256>>>(edges, size, degree, shift);
+  bucket_degree<<<blocks(groups, 256), 256>>>(degree, ids, groups, shift);
+  void* temp = nullptr;
+  size_t bytes = 0;
+  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, groups, 0, 6);
+  device_alloc(&temp, bytes);
+  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, groups, 0, 6);
+  device_free(temp);
+  invert<<<blocks(groups, 256), 256>>>(order, ids, groups);
+  relabel<<<blocks(size, 256), 256>>>(edges, size, ids, shift);
+  device_free(ids);
+  device_free(order);
+  device_free(degree);
+  device_free(sorted);
 }
 
 void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Config& config, bool print_info) {
@@ -614,6 +753,8 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   cudaEventCreate(&stop);
   cudaEventRecord(start);
 
+  const Ordering ordering = select_order(d_cols_rows_zipped, nnz);
+  orient(d_cols_rows_zipped, nnz, ordering);
   radix_sort(d_cols_rows_zipped, nnz);
   nnz = unique(d_cols_rows_zipped, nnz);
 
@@ -638,6 +779,14 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   unpack_lower<<<blocks(compressed_size_l, 256), 256>>>(global_idxs, d_row_id_l, d_set_ptr_l + 1, compressed_size_l);
   inclusive_sum(d_set_ptr_l + 1, d_set_ptr_l + 1, N / 32);
 
+  Count* directory = nullptr;
+  if (ordering == Ordering::vertices) {
+    device_alloc(&directory, (compressed_size_l + 1) * sizeof(Count));
+    cudaMemset(directory, 0, (compressed_size_l + 1) * sizeof(Count));
+    index_lower<<<blocks(compressed_size_l, 256), 256>>>(global_idxs, d_set_ptr_l, directory + 1, compressed_size_l, N);
+    inclusive_sum(directory + 1, directory + 1, compressed_size_l);
+  }
+
   // Rows with fewer than two neighbors cannot close a triangle.
   uint8_t* d_mask;
   device_alloc(&d_mask, nnz * sizeof(uint8_t));
@@ -649,7 +798,7 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   device_free(d_cols_rows_zipped);
   d_cols_rows_zipped = d_cols_rows_zipped_short;
 
-  // No remaining row can form a triangle. Avoid size - 1 in complete_sum.
+  // No remaining row can form a triangle.
   if (nnz == 0) {
     cudaEventRecord(stop);
     cudaEventSynchronize(stop);
@@ -660,6 +809,7 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     device_free(d_cols_rows_zipped);
     device_free(global_idxs);
     device_free(d_mask_l);
+    if (directory) device_free(directory);
     device_free(d_row_id_l);
     device_free(d_set_ptr_l);
     if (print_info) print_summary(config, 0, elapsed, 0, 0);
@@ -677,36 +827,24 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   build_upper<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, global_idxs, d_mask_u, d_idxs, nnz);
   device_free(d_cols_rows_zipped);
   const Count compressed_size_u = compress_mask(global_idxs, d_mask_u, nnz, Or_Custom{});
-  // Create d_col_id_u
-  Vertex* d_col_id_u;
-  device_alloc(&d_col_id_u, compressed_size_u * sizeof(Vertex));
-  unpack_upper<<<blocks(compressed_size_u, 256), 256>>>(global_idxs, d_col_id_u, compressed_size_u);  // Compressed cols
-  // Create d_set_ptr_u
-  Count* d_set_ptr_u;
-  // One offset per nonempty row plus the sentinel, even for sparse high-ID graphs.
-  device_alloc(&d_set_ptr_u, (std::min(N, compressed_size_u) + 1) * sizeof(Count));
-  const Count non_zero_rows = run_length_encode(
-      thrust::make_transform_iterator(global_idxs, UpperRow{}), d_set_ptr_u, compressed_size_u);
-  device_free(global_idxs);
-  complete_sum(d_set_ptr_u, d_set_ptr_u, non_zero_rows);
+  Count *ends, *reversed;
+  device_alloc(&ends, compressed_size_u * sizeof(Count));
+  device_alloc(&reversed, compressed_size_u * sizeof(Count));
+  inclusive_sum(thrust::make_transform_iterator(d_mask_u, Popc_Custom{}), ends, compressed_size_u);
+  scan_row_ends({global_idxs, ends, compressed_size_u}, reversed);
 
-  WarpCount* popc_long;
-  device_alloc(&popc_long, (compressed_size_u + 1) * sizeof(WarpCount));
-  complete_sum(thrust::make_transform_iterator(d_mask_u, Popc_Custom()), popc_long, compressed_size_u);
-  // Create popc_array
-  Count* popc_array;
-  device_alloc(&popc_array, (non_zero_rows + 1) * sizeof(Count));
-  gather_popc_array<<<blocks(non_zero_rows + 1, 256), 256>>>(popc_array, popc_long, d_set_ptr_u, non_zero_rows + 1);
   MaskWork* work;
   device_alloc(&work, compressed_size_u * sizeof(MaskWork));
-  build_work<<<blocks(compressed_size_u, 256), 256>>>(popc_long, d_set_ptr_u, popc_array, non_zero_rows,
-                                                     d_mask_u, d_col_id_u, work, compressed_size_u);
+  WarpCount* d_n_blocks_per_row;
+  device_alloc(&d_n_blocks_per_row, (compressed_size_u + 1) * sizeof(WarpCount));
+  cudaMemset(d_n_blocks_per_row, 0, sizeof(WarpCount));
+  build_work<<<blocks(compressed_size_u, 256), 256>>>(d_n_blocks_per_row, ends, reversed, d_mask_u,
+      global_idxs, work, compressed_size_u, d_set_ptr_l, d_row_id_l, d_idxs);
+  device_free(ends);
+  device_free(reversed);
+  device_free(global_idxs);
   device_free(d_mask_u);
-  device_free(d_col_id_u);
-  device_free(d_set_ptr_u);
-  device_free(popc_array);
-  complete_sum(popc_long, popc_long, compressed_size_u);
-  WarpCount* d_n_blocks_per_row = popc_long;
+  inclusive_sum(d_n_blocks_per_row + 1, d_n_blocks_per_row + 1, compressed_size_u);
   WarpCount total_num_warps;
   cudaMemcpy(&total_num_warps, d_n_blocks_per_row + compressed_size_u, sizeof(WarpCount), cudaMemcpyDeviceToHost);
   uint64_t total_num_blocks = (total_num_warps + 3ULL) / 4ULL;  // A block will be 4 warps
@@ -730,9 +868,10 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
 
   cudaEventRecord(start);
   if (total_num_blocks > 0) {
-    compute_binary_popcount_mma_9<<<static_cast<unsigned int>(total_num_blocks), threadsPerBlock>>>(
+    const auto kernel = directory ? compute_binary_popcount_mma_9<true> : compute_binary_popcount_mma_9<false>;
+    kernel<<<static_cast<unsigned int>(total_num_blocks), threadsPerBlock>>>(
         work, d_mask_l, d_row_id_l, d_set_ptr_l, d_idxs, d_result,
-        compressed_size_u, d_n_blocks_per_row, total_num_warps, samples);
+        compressed_size_u, d_n_blocks_per_row, total_num_warps, samples, directory, N);
   }
   cudaEventRecord(stop);
   const cudaError_t status = cudaEventSynchronize(stop);
@@ -753,6 +892,7 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   device_free(d_set_ptr_l);
   device_free(d_n_blocks_per_row);
   device_free(samples);
+  if (directory) device_free(directory);
 
   cudaMemcpy(&triangle_count, d_result, sizeof(TriangleCount), cudaMemcpyDeviceToHost);
   device_free(d_result);
