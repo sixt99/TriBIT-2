@@ -22,7 +22,7 @@ fi
 if [[ -n "$SIF_PATH" ]]; then
     echo "Running inside container: $SIF_PATH"
     WORKFOLDER="/app"
-    ARTIFACT_DIR="$WORKFOLDER/artifact/sc26"
+    ARTIFACT_DIR="$WORKFOLDER/artifact"
     mkdir -p results/raw
     cmd=(singularity exec \
         --nv \
@@ -35,7 +35,7 @@ if [[ -n "$SIF_PATH" ]]; then
 # RUNNING NATIVELY 
 else
     echo "Running natively (no SIF_PATH set)"
-    WORKFOLDER="../.."
+    WORKFOLDER=".."
     ARTIFACT_DIR="."
     cmd=()
 fi

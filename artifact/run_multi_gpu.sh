@@ -18,7 +18,7 @@ if [[ -n "$SIF_PATH" ]]; then
 
 # RUNNING NATIVELY 
 else
-    WORKFOLDER="../.."
+    WORKFOLDER=".."
     plot_cmd=()
     echo "Running natively (no SIF_PATH set)"
 fi

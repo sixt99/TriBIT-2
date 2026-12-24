@@ -5,7 +5,7 @@
 #SBATCH --time 01:00:00
 #SBATCH --ntasks-per-node=1
 
-DATA_PATH=artifact/sc26/data/multi_gpu/gsh-2015-host/gsh-2015-host 
+DATA_PATH=artifact/data/multi_gpu/gsh-2015-host/gsh-2015-host
 N_PARTITIONS=64
 
 # Run natively

@@ -15,7 +15,7 @@ if [[ -n "$SIF_PATH" ]]; then
     echo "Running inside container: $SIF_PATH"
 # RUNNING NATIVELY
 else
-    WORKFOLDER="../.."
+    WORKFOLDER=".."
     echo "Running natively (no SIF_PATH set)"
 fi
 

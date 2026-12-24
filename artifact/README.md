@@ -67,12 +67,12 @@ This produces:
 If using `tribit.sif`, 
 ```bash
 export SIF_PATH=/path/to/tribit.sif
-cd artifact/sc26
+cd artifact
 singularity exec "$SIF_PATH" python3 download/download_data_single.py --input download/graphs_subset.txt --output data
 ```
 If NOT using `tribit.sif`,
 ```bash
-cd artifact/sc26
+cd artifact
 python3 download/download_data_single.py --input download/graphs_subset.txt --output data # Requires ssgetpy
 ```
 - Downloads 15.55 GiB.
@@ -83,7 +83,7 @@ To run the full Single-GPU experiments, set `--input` to `download/graphs.txt`. 
 ATTENTION: Before downloading the Large Web Graphs, please make sure you have 32 H100 GPUs across 8 nodes, with SLURM correctly configured. Otherwise, please do not download these matrices, and focus solely on the Single-GPU experiments.
 
 ```bash
-cd artifact/sc26
+cd artifact
 chmod +x download/download_data_multi.sh
 ./download/download_data_multi.sh --output data/multi_gpu
 ```
@@ -97,7 +97,7 @@ chmod +x download/download_data_multi.sh
 ```bash
 export SIF_PATH=/path/to/tribit.sif   # optional; omit to run natively
 export TMPDIR=/path/to/tmpdir # /tmp
-cd artifact/sc26
+cd artifact
 ./run_single_gpu.sh           # directly
 #sbatch run_single_gpu.sh     # or via SLURM
 ```
@@ -111,7 +111,7 @@ cd artifact/sc26
 
 ```bash
 export SIF_PATH=/path/to/tribit.sif   # optional; omit to run natively
-cd artifact/sc26
+cd artifact
 sbatch run_multi_gpu.sh # SLURM is needed for 32-GPU experiments
 ```
 
@@ -124,7 +124,7 @@ sbatch run_multi_gpu.sh # SLURM is needed for 32-GPU experiments
 
 ```bash
 export SIF_PATH=/path/to/tribit.sif   # optional; omit to run natively
-cd artifact/sc26
+cd artifact
 chmod +x run_scalability.sh
 ./run_scalability.sh
 ```
@@ -149,7 +149,7 @@ The same single-GPU benchmark driver used for TriBIT can be used to run each bas
 ```bash
 export SIF_PATH=/path/to/tribit.sif   # optional; omit to run natively
 export TMPDIR=/path/to/tmpdir         # /tmp
-cd artifact/sc26
+cd artifact
 ./run_single_gpu.sh $EXE_PATH
 ```
 where EXE_PATH is `tot`, `bbtc`, or `WeTriC/tc`. Run the command separately for each technique. The benchmark script writes the results to the corresponding CSV file in `results/raw/`.
@@ -158,12 +158,12 @@ where EXE_PATH is `tot`, `bbtc`, or `WeTriC/tc`. Run the command separately for 
 Once the desired benchmark results have been generated, run:
 
 ```bash
-cd artifact/sc26
+cd artifact
 python3 analysis/compare_single.py
 ```
 or, if the `.sif` file is used,
 ```bash
-cd artifact/sc26
+cd artifact
 singularity exec "$SIF_PATH" python3 analysis/compare_single.py
 ```
 
