@@ -541,3 +541,16 @@ yeast
 G23
 nlpkkt200
 HV15R
+MAWI/mawi_201512020330
+Sybrandt/AGATHA_2015
+GAP/GAP-urand
+GAP/GAP-kron
+MAWI/mawi_201512020130
+FlowIPM22/Spielman_k600
+MAWI/mawi_201512020030
+SNAP/com-Friendster
+GAP/GAP-twitter
+LAW/sk-2005
+GAP/GAP-web
+FlowIPM22/Spielman_k500
+SNAP/twitter7
