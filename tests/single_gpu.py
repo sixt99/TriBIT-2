@@ -49,6 +49,19 @@ if __name__ == "__main__":
     check("singleton", 2, [(1, 2)])
     check("empty column groups", 130, [(1, 2), (1, 66), (1, 129), (2, 66)])
     check("dense", 133, list(combinations(range(1, 134), 2)))
+    # One shared source slice, holes in both halves of a middle slice,
+    # and partial overlap among the closing edges. Include a short column
+    # and a long one to exercise both directions of the tiled traversal.
+    middle = [v for v in range(33, 65) if v not in (34, 41, 52, 63)]
+    last = list(range(97, 168))
+    tiled = [(i, v) for i in range(1, 33) for v in middle + last
+             if (i + v) % 5]
+    tiled += [(v, k) for v in middle for k in last[:27] if (v + k) % 3]
+    tiled += [(v, k) for v in middle for k in middle if v < k and (v ^ k) & 1]
+    check("masked rectangles", 171, tiled + [(b, a) for a, b in tiled[::9]])
+    # More vertices than entries disables the resident input copy.
+    # The tiled kernel still needs its index after early deduplication.
+    check("nonresident rectangles", 8193, tiled + tiled[::5])
     # More than 32K unique edges, with empty source groups and a partial
     # group. The segmented sort must preserve destination order within a row.
     clique = list(combinations([*range(1, 134), *range(514, 649)], 2))
