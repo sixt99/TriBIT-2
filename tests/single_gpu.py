@@ -54,6 +54,22 @@ if __name__ == "__main__":
     clique = list(combinations([*range(1, 134), *range(514, 649)], 2))
     rng.shuffle(clique)
     check("segmented source sort", 1024, clique + clique[::7])
+    # A regular graph with sorted upper rows. Leave gaps and use a partial
+    # last group. One late inversion or repeat must disable the fast path.
+    ordered = [(i, j) for i in range(1, 8194) if (i - 1) // 32 != 15
+               for j in range(i + 1, min(i + 9, 8194))]
+    check("sorted upper rows", 8193, ordered)
+    check("late inversion", 8193, ordered[:-2] + ordered[-2:][::-1])
+    check("adjacent duplicate", 8193, ordered + [ordered[-1]])
+    # The 32nd source and largest destination make an all-ones local key.
+    # Equal-valued padding must not corrupt the high column bits.
+    maximum = [(i, j) for i in range(1, 8193) for j in range(i + 1, min(i + 7, 8193))]
+    check("maximum local key", 8192, sorted(maximum + [(31, 8192), (32, 8192)]))
+    # The first column groups have 32 * 32 edges. A single extra edge
+    # exceeds one block's capacity and requires the general sort.
+    full = [(i, j) for i in range(1, 2049) for j in range(i + 1, min(i + 33, 2049))]
+    check("full sorted group", 2048, full)
+    check("oversized sorted group", 2048, sorted(full + [(1, 34)]))
     # Pad the input with duplicates to retain the original vertex order and
     # engage the bitmap index. Cluster rows with colliding bits in sparse
     # buckets, including misses and hits more than 16 rows from a bucket end.

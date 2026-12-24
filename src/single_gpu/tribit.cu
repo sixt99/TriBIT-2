@@ -307,8 +307,8 @@ Config program_options(int argc, char* argv[]) {
   return config;
 }
 
-// Pack [column group | row | lane] into 2*bits. Sorting this key
-// makes duplicates adjacent and also prepares the lower bitmap reduction.
+// Pack [column group | row | lane] into 2*bits. The lower reduction
+// combines lanes with OR, so their order and multiplicity do not matter.
 __global__ void pack_lower(const PackedEdge* input, PackedEdge* edges, Count size, unsigned bits,
                            const Vertex* rank, unsigned shift) {
   const Count idx = thread_index();
@@ -378,35 +378,50 @@ __global__ void extract_neighbors(const PackedEdge* edges, Vertex* neighbors, Co
     row_ends[row] = idx + 1;
 }
 
-// Once sorted, a single adjacent match requires full compaction. Stop
-// each block on its first match so duplicate-heavy inputs cost little.
-__global__ void detect_duplicates(const PackedEdge* edges, Count size, Count* duplicate) {
+constexpr unsigned sort_threads = 128;
+constexpr unsigned keys_per_thread = 8;
+constexpr Count group_capacity = sort_threads * keys_per_thread;
+
+// The block sort needs strictly increasing (source, destination) edges and
+// bounded groups. A sorted group overflows if two entries group_capacity
+// apart share the high 27 source bits. After a general sort, only adjacent
+// duplicates matter because packed keys need not be numerically increasing.
+template <bool check_groups>
+__global__ void detect_violation(const PackedEdge* edges, Count size, Count* flag) {
   for (Count base = blockIdx.x * blockDim.x; base < size - 1; base += gridDim.x * blockDim.x) {
     const Count i = base + threadIdx.x;
-    if (__syncthreads_or(i + 1 < size && edges[i] == edges[i + 1])) {
-      if (threadIdx.x == 0) atomicExch(duplicate, 1u);
+    bool bad = false;
+    if (i + 1 < size) {
+      bad = check_groups ? edges[i] >= edges[i + 1] : edges[i] == edges[i + 1];
+      if (check_groups && i + group_capacity < size)
+        bad |= (edges[i] >> 37) == (edges[i + group_capacity] >> 37);
+    }
+    if (__syncthreads_or(bad)) {
+      if (threadIdx.x == 0) atomicExch(flag, 1u);
       return;
     }
   }
 }
 
+template <bool check_groups>
+bool check_edges(const PackedEdge* edges, Count size) {
+  Count* flag;
+  device_alloc(&flag, sizeof(Count));
+  cudaMemset(flag, 0, sizeof(Count));
+  detect_violation<check_groups><<<4096, 256>>>(edges, size, flag);
+  Count bad;
+  const auto status = cudaMemcpy(&bad, flag, sizeof(Count), cudaMemcpyDeviceToHost);
+  device_free(flag);
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  return !bad;
+}
+
 Count unique(PackedEdge*& d_in, Count num_items) {
+  if (num_items >= 1000000 && check_edges<false>(d_in, num_items)) return num_items;
   void* d_temp_storage = nullptr;
   size_t temp_storage_bytes = 0;
-
   Count* d_num_selected;
   device_alloc(&d_num_selected, sizeof(Count));
-  if (num_items >= 1000000) {
-    cudaMemset(d_num_selected, 0, sizeof(Count));
-    detect_duplicates<<<4096, 256>>>(d_in, num_items, d_num_selected);
-    Count found;
-    const auto status = cudaMemcpy(&found, d_num_selected, sizeof(Count), cudaMemcpyDeviceToHost);
-    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-    if (!found) {
-      device_free(d_num_selected);
-      return num_items;
-    }
-  }
   PackedEdge* d_out;
   device_alloc(&d_out, num_items * sizeof(PackedEdge));
 
@@ -446,6 +461,43 @@ void fill_empty_groups(Count* ends, Count groups) {
   device_free(temp);
 }
 
+// A block owns one column group. Omit those shared high bits so each
+// sortable key fits in a single register. Restore them on writeback.
+__global__ void order_lower(const PackedEdge* edges, PackedEdge* packed, const Count* offsets, unsigned bits) {
+  using Sort = cub::BlockRadixSort<unsigned, sort_threads, keys_per_thread>;
+  __shared__ typename Sort::TempStorage storage;
+  const Count col = blockIdx.x;
+  const Count first = offsets[col], size = offsets[col + 1] - first;
+  if (!size) return;
+
+  // Padding can tie a real maximum key. It must match all its bits even
+  // outside the radix range so either one produces the same packed edge.
+  const unsigned pad = (PackedEdge{1} << (bits + 5)) - 1;
+  unsigned keys[keys_per_thread];
+  #pragma unroll
+  for (unsigned j = 0; j < keys_per_thread; ++j) {
+    const unsigned i = threadIdx.x + sort_threads * j;
+    const PackedEdge edge = i < size ? edges[first + i] : 0;
+    keys[j] = i < size ? (static_cast<Vertex>(edge) << 5) | ((edge >> 32) & 31) : pad;
+  }
+  Sort(storage).SortBlockedToStriped(keys, 0, bits + 5);
+  #pragma unroll
+  for (unsigned j = 0; j < keys_per_thread; ++j) {
+    const unsigned i = threadIdx.x + sort_threads * j;
+    if (i < size) packed[first + i] = (PackedEdge{col} << (bits + 5)) | keys[j];
+  }
+}
+
+Count* group_offsets(const PackedEdge* edges, Count size, unsigned bits) {
+  const Count groups = N / 32;
+  Count* offsets;
+  device_alloc(&offsets, (groups + 1) * sizeof(Count));
+  cudaMemset(offsets, 0, (groups + 1) * sizeof(Count));
+  group_ends<<<blocks(size, 256), 256>>>(edges, size, bits, offsets + 1);
+  fill_empty_groups(offsets + 1, groups);
+  return offsets;
+}
+
 unsigned sort_upper(PackedEdge*& edges, Count size, unsigned bits) {
   const Count groups = N / 32;
   // For short segments, a global stable radix sort costs less than building
@@ -455,11 +507,7 @@ unsigned sort_upper(PackedEdge*& edges, Count size, unsigned bits) {
     radix_sort(edges, size, 32, 32 + bits);
     return 0;
   }
-  Count* offsets;
-  device_alloc(&offsets, (groups + 1) * sizeof(Count));
-  cudaMemset(offsets, 0, (groups + 1) * sizeof(Count));
-  group_ends<<<blocks(size, 256), 256>>>(edges, size, bits, offsets + 1);
-  fill_empty_groups(offsets + 1, groups);
+  Count* offsets = group_offsets(edges, size, bits);
   PackedEdge* output;
   device_alloc(&output, size * sizeof(PackedEdge));
   void* temp = nullptr;
@@ -834,10 +882,10 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     if (print_info) print_summary(config, 0, 0, 0, 0);
     return;
   }
-  PackedEdge* d_cols_rows_zipped;
-  device_alloc(&d_cols_rows_zipped, nnz * sizeof(PackedEdge));
-  if (!resident) upload_edges(chunks, d_cols_rows_zipped);
-  const PackedEdge* input = resident ? resident : d_cols_rows_zipped;
+  PackedEdge* edges;
+  device_alloc(&edges, nnz * sizeof(PackedEdge));
+  if (!resident) upload_edges(chunks, edges);
+  const PackedEdge* input = resident ? resident : edges;
 
   cudaEvent_t start, stop;
   cudaEventCreate(&start);
@@ -846,17 +894,38 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
 
   const Ordering ordering = select_order(input, nnz);
   const unsigned bits = 32 - __builtin_clz(N - 1);
-  orient_and_pack(input, d_cols_rows_zipped, nnz, ordering, bits);
-  radix_sort(d_cols_rows_zipped, nnz, 0, 2 * bits);
-  nnz = unique(d_cols_rows_zipped, nnz);
+  // A bounded, sorted input already supplies U. Build only L in this case.
+  const bool ordered = resident && ordering == Ordering::original && bits <= 27 && nnz >= 32768 &&
+                       check_edges<true>(resident, nnz);
+  // Delay compaction until the source sort to skip five low radix bits.
+  // Compact early on the low-memory path and for dense slice orderings
+  // where duplicate edges can make the second sort more expensive.
+  const bool defer_unique = resident && (ordering != Ordering::slices || nnz / N < 16);
+  if (ordered) {
+    Count* offsets = group_offsets(input, nnz, 32);
+    order_lower<<<N / 32, sort_threads>>>(input, edges, offsets, bits);
+    device_free(offsets);
+  } else {
+    orient_and_pack(input, edges, nnz, ordering, bits);
+    radix_sort(edges, nnz, defer_unique ? 5 : 0, 2 * bits);
+    if (!defer_unique) nnz = unique(edges, nnz);
+  }
 
   // -------- MATRIX L -------- //
   auto [lower_keys, d_mask_l, compressed_size_l] = reduce_by_key(
-      thrust::make_transform_iterator(d_cols_rows_zipped, LowerKey{bits}),
-      thrust::make_transform_iterator(d_cols_rows_zipped, LaneMask{}), nnz, Or_Custom{});
-  // Equal source IDs are already ordered by destination within each
-  // group. A stable sort on the source alone gives lexicographic order.
-  const unsigned packed_bits = sort_upper(d_cols_rows_zipped, nnz, bits);
+      thrust::make_transform_iterator(edges, LowerKey{bits}),
+      thrust::make_transform_iterator(edges, LaneMask{}), nnz, Or_Custom{});
+  // The lower OR reduction tolerates duplicate edges. After a stable
+  // source sort, identical edges are consecutive and U can be deduplicated.
+  unsigned packed_bits = 0;
+  if (ordered) {
+    device_free(edges);
+    edges = nullptr;
+  } else {
+    packed_bits = sort_upper(edges, nnz, bits);
+    if (defer_unique) nnz = unique(edges, nnz);
+  }
+  const PackedEdge* upper_edges = ordered ? resident : edges;
   Vertex* d_row_id_l;
   device_alloc(&d_row_id_l, compressed_size_l * sizeof(Vertex));
   Count* d_set_ptr_l;
@@ -885,11 +954,11 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   const bool dense = N <= nnz;
   Count* row_ends = nullptr;
   if (dense) device_alloc(&row_ends, N * sizeof(Count));
-  extract_neighbors<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, d_idxs, row_ends, nnz, packed_bits);
+  extract_neighbors<<<blocks(nnz, 256), 256>>>(upper_edges, d_idxs, row_ends, nnz, packed_bits);
   auto [upper_keys, d_mask_u, compressed_size_u] = reduce_by_key(
-      thrust::make_transform_iterator(d_cols_rows_zipped, UpperKey{packed_bits}),
-      thrust::make_transform_iterator(d_cols_rows_zipped, LaneMask{packed_bits ? 5u : 0u}), nnz, Or_Custom{});
-  device_free(d_cols_rows_zipped);
+      thrust::make_transform_iterator(upper_edges, UpperKey{packed_bits}),
+      thrust::make_transform_iterator(upper_edges, LaneMask{packed_bits ? 5u : 0u}), nnz, Or_Custom{});
+  if (!ordered) device_free(edges);
   Count* ends;
   device_alloc(&ends, compressed_size_u * sizeof(Count));
   inclusive_sum(thrust::make_transform_iterator(d_mask_u, Popc_Custom{}), ends, compressed_size_u);
