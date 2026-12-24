@@ -17,6 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <future>
+#include <limits>
+#include <sched.h>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -39,7 +42,6 @@ constexpr Vertex max_dimension = UINT32_MAX - UINT32_MAX % 32;
 constexpr Count max_edges = INT_MAX;
 
 Vertex N;
-__constant__ Vertex d_N;
 
 template <typename T>
 void device_alloc(T** devPtr, size_t size) {
@@ -143,30 +145,15 @@ Count device_select_flagged(in_T d_in, out_T d_out, mask_T d_mask, Count size) {
   return h_count;
 }
 
-template <typename T>
-struct NullableType {
-  T value = T(0);
-  bool is_null = false;
-};
-
-template <typename A, typename B, typename C>
-__device__ NullableType<A> binary_search(A idx_start,
-                                         A idx_end,  // exclusive
-                                         B* values, C target) {
-  NullableType<A> result;
-  while (idx_start < idx_end) {
-    A middle_point = idx_start + (idx_end - idx_start) / 2;
-    if (values[middle_point] < target)
-      idx_start = middle_point + 1;
-    else if (target < values[middle_point])
-      idx_end = middle_point;
-    else {
-      result.value = middle_point;
-      return result;
-    }
+__device__ Mask lookup_lower(Vertex row, Count begin, Count end, const Vertex* rows, const Mask* masks) {
+  if (begin == end || row > rows[end - 1]) return 0;
+  // Use a uniform step count for the active lanes in each column.
+  Count at = begin;
+  for (Count span = end - begin; span > 1; span = (span + 1) / 2) {
+    const Count mid = at + span / 2;
+    if (mid < end && rows[mid] <= row) at = mid;
   }
-  result.is_null = true;
-  return result;
+  return rows[at] == row ? masks[at] : 0;
 }
 
 template <typename A, typename B, typename C>
@@ -183,15 +170,63 @@ __device__ A binary_search_bounds(A idx_start,
   return idx_start - 1;
 }
 
-// Parse wide before narrowing so neither padding nor 1-based IDs can wrap.
-void read_mtx(const std::string& input_file, std::vector<PackedEdge>& edges) {
-  std::ifstream file(input_file);
-  if (!file) throw std::runtime_error("cannot open " + input_file);
+struct EdgeChunk {
+  std::vector<PackedEdge> edges;
+  uint64_t entries = 0;
+};
+
+// Each worker owns lines whose first byte lies in [begin, end). File offsets
+// advance by line length to avoid a tellg() system call on every entry.
+EdgeChunk read_chunk(const std::string& path, std::streamoff begin, std::streamoff end,
+                     Vertex rows, size_t reserve) {
+  // Use large reads on shared filesystems. The buffer must outlive the stream.
+  std::vector<char> buffer(512 * 1024);
+  std::ifstream file;
+  file.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
+  file.open(path, std::ios::binary);
+  if (!file) throw std::runtime_error("cannot open " + path);
+  file.seekg(begin - 1);
+  file.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+  std::streamoff offset = file.tellg();
+  EdgeChunk chunk;
+  chunk.edges.reserve(reserve);
+  std::string line;
+  while (offset >= 0 && offset < end && std::getline(file, line)) {
+    offset += line.size() + 1;
+    const char* pos = line.data();
+    const char* last = pos + line.size();
+    auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    while (pos != last && space(*pos)) ++pos;
+    if (pos == last || *pos == '%') continue;
+    auto read_vertex = [&]() -> Vertex {
+      uint64_t id;
+      auto [next, error] = std::from_chars(pos, last, id);
+      if (error != std::errc{} || id == 0 || id > rows || (next != last && !space(*next)))
+        throw std::runtime_error("invalid vertex ID near byte " + std::to_string(offset));
+      pos = next;
+      while (pos != last && space(*pos)) ++pos;
+      return static_cast<Vertex>(id - 1);
+    };
+    Vertex r = read_vertex();
+    Vertex c = read_vertex();
+    ++chunk.entries;
+    if (r == c) continue;
+    if (r < c) std::swap(r, c);
+    chunk.edges.push_back((PackedEdge{c} << 32) | r);
+  }
+  if (file.bad()) throw std::runtime_error("error reading " + path);
+  return chunk;
+}
+
+Count read_mtx(const std::string& path, std::vector<EdgeChunk>& chunks) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) throw std::runtime_error("cannot open " + path);
+  const std::streamoff length = file.tellg();
+  file.seekg(0);
   std::string line;
   while (std::getline(file, line)) {
     if (!line.empty() && line.front() != '%') break;
   }
-
   uint64_t rows, cols, entries;
   std::istringstream header(line);
   if (!(header >> rows >> cols >> entries) || rows != cols || rows == 0)
@@ -200,38 +235,31 @@ void read_mtx(const std::string& input_file, std::vector<PackedEdge>& edges) {
     throw std::runtime_error("matrix dimension exceeds the padded 32-bit limit of " + std::to_string(max_dimension));
   N = static_cast<Vertex>((rows + 31) / 32 * 32);
 
-  // The header can include self-loops, which do not enter DeviceSelect.
-  if (entries <= max_edges) edges.reserve(entries);
-  uint64_t seen = 0;
-  while (std::getline(file, line)) {
-    const char* pos = line.data();
-    const char* end = pos + line.size();
-    auto skip_space = [&]() {
-      while (pos != end && (*pos == ' ' || *pos == '\t' || *pos == '\r')) ++pos;
-    };
-    skip_space();
-    if (pos == end || *pos == '%') continue;
-    auto read_vertex = [&]() -> Vertex {
-      uint64_t id;
-      auto [next, error] = std::from_chars(pos, end, id);
-      if (error != std::errc{} || id == 0 || id > rows ||
-          (next != end && *next != ' ' && *next != '\t' && *next != '\r'))
-        throw std::runtime_error("invalid vertex ID at entry " + std::to_string(seen + 1));
-      pos = next;
-      skip_space();
-      return static_cast<Vertex>(id - 1);
-    };
-    Vertex r = read_vertex();
-    Vertex c = read_vertex();  // Ignore any weight columns.
-    ++seen;
-    if (r == c) continue;
-    if (edges.size() == max_edges)
-      throw std::runtime_error("too many non-loop entries for CUB DeviceSelect (maximum " +
-                               std::to_string(max_edges) + ")");
-    if (r < c) std::swap(r, c);
-    edges.push_back((PackedEdge{c} << 32) | r);
+  const std::streamoff begin = file.eof() ? length : static_cast<std::streamoff>(file.tellg());
+  const std::streamoff bytes = length - begin;
+  cpu_set_t cpus;
+  const int available = sched_getaffinity(0, sizeof(cpus), &cpus) == 0 ? CPU_COUNT(&cpus) : 1;
+  const int workers = std::min<std::streamoff>({16, available, 1 + bytes / (8 << 20)});
+  // Byte ranges rarely contain equal numbers of entries.
+  const size_t average = entries <= max_edges ? entries / workers : 0;
+  const size_t reserve = workers == 1 ? average : average + average / 10;
+  std::vector<std::future<EdgeChunk>> jobs;
+  for (int i = 0; i < workers; ++i) {
+    const auto policy = workers == 1 ? std::launch::deferred : std::launch::async;
+    jobs.push_back(std::async(policy, read_chunk, path, begin + bytes * i / workers,
+                              begin + bytes * (i + 1) / workers, static_cast<Vertex>(rows), reserve));
+  }
+  uint64_t seen = 0, nnz = 0;
+  for (auto& job : jobs) {
+    chunks.push_back(job.get());
+    seen += chunks.back().entries;
+    nnz += chunks.back().edges.size();
   }
   if (seen != entries) throw std::runtime_error("entry count differs from Matrix Market header");
+  if (nnz > max_edges)
+    throw std::runtime_error("too many non-loop entries for CUB DeviceSelect (maximum " +
+                             std::to_string(max_edges) + ")");
+  return static_cast<Count>(nnz);
 }
 
 struct Config {
@@ -280,22 +308,32 @@ Config program_options(int argc, char* argv[]) {
   return config;
 }
 
-__global__ void find_global_idxs(const PackedEdge* d_cols_rows_zipped, GlobalIndex* global_idxs, const Count size) {
+// Move the five within-mask bits below the row. This lets CUB sort
+// one 64-bit key instead of moving a separate mask on every radix pass.
+__global__ void build_lower(const PackedEdge* edges, GlobalIndex* keys, Count size) {
   const Count idx = thread_index();
-  if (idx < size) {
-    const Vertex c = static_cast<Vertex>(d_cols_rows_zipped[idx] >> 32);
-    const Vertex r = static_cast<Vertex>(d_cols_rows_zipped[idx]);
-    global_idxs[idx] = r + GlobalIndex{c / 32} * d_N;
-  }
+  if (idx >= size) return;
+  const PackedEdge edge = edges[idx];
+  const Vertex c = edge >> 32;
+  keys[idx] = (PackedEdge{c & ~31u} << 32) | (PackedEdge{static_cast<Vertex>(edge)} << 5) | (c & 31);
 }
 
-__global__ void find_global_idxs_u(const PackedEdge* d_cols_rows_zipped, GlobalIndex* global_idxs, const Count size) {
+struct LowerKey {
+  __device__ GlobalIndex operator()(GlobalIndex key) const { return key >> 5; }
+};
+
+struct LowerMask {
+  __device__ Mask operator()(GlobalIndex key) const { return Mask{1} << (31 - (key & 31)); }
+};
+
+__global__ void build_upper(const PackedEdge* edges, GlobalIndex* keys, Mask* masks, Vertex* rows, Count size) {
   const Count idx = thread_index();
-  if (idx < size) {
-    const Vertex c = static_cast<Vertex>(d_cols_rows_zipped[idx] >> 32);
-    const Vertex r = static_cast<Vertex>(d_cols_rows_zipped[idx]);
-    global_idxs[idx] = GlobalIndex{c} * (d_N / 32) + r / 32;
-  }
+  if (idx >= size) return;
+  const PackedEdge edge = edges[idx];
+  const Vertex r = static_cast<Vertex>(edge);
+  keys[idx] = edge >> 5;
+  masks[idx] = Mask{1} << (31 - r % 32);
+  rows[idx] = r;
 }
 
 template <typename T>
@@ -322,44 +360,22 @@ __host__ Count unique(T*& d_in, Count num_items) {
 }
 
 template <typename T>
-__host__ void radix_sort(T*& input, const Count size) {
+__host__ void radix_sort(T*& input, const Count size, int first_bit = 0) {
   void* d_temp_storage = nullptr;
   size_t temp_storage_bytes = 0;
+  // Only the occupied bits of the high vertex ID participate in sorting.
+  const int end_bit = 64 - __builtin_clz(N - 1);
   T* output;
   device_alloc(&output, size * sizeof(T));
 
-  cub::DeviceRadixSort::SortKeys(d_temp_storage, temp_storage_bytes, input, output, size);
+  cub::DeviceRadixSort::SortKeys(d_temp_storage, temp_storage_bytes, input, output, size, first_bit, end_bit);
   device_alloc(&d_temp_storage, temp_storage_bytes);
-  cub::DeviceRadixSort::SortKeys(d_temp_storage, temp_storage_bytes, input, output, size);
+  cub::DeviceRadixSort::SortKeys(d_temp_storage, temp_storage_bytes, input, output, size, first_bit, end_bit);
 
   device_free(input);
   device_free(d_temp_storage);
 
   input = output;
-}
-
-template <typename keyt, typename valuet>
-__host__ void radix_sort_pairs(keyt*& global_idxs, valuet*& d_cols, const Count size) {
-  void* d_temp_storage = nullptr;
-  size_t temp_storage_bytes = 0;
-
-  keyt* global_idxs_out;
-  valuet* d_cols_out;
-  device_alloc(&global_idxs_out, size * sizeof(keyt));
-  device_alloc(&d_cols_out, size * sizeof(valuet));
-
-  cub::DeviceRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, global_idxs, global_idxs_out, d_cols, d_cols_out,
-                                  size);
-  device_alloc(&d_temp_storage, temp_storage_bytes);
-  cub::DeviceRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, global_idxs, global_idxs_out, d_cols, d_cols_out,
-                                  size);
-
-  device_free(global_idxs);
-  device_free(d_cols);
-  device_free(d_temp_storage);
-
-  global_idxs = global_idxs_out;
-  d_cols = d_cols_out;
 }
 
 struct Or_Custom {
@@ -414,81 +430,71 @@ __host__ Count compress_mask(GlobalIndex*& global_idxs, Mask*& d_mask_l, const C
   return num_runs_out;
 }
 
-template <typename T>
-__global__ void compute_histogram_l(const T* d_input, Count* d_hist, Count size) {
+__global__ void unpack_lower(const GlobalIndex* keys, Vertex* rows, Count* histogram, Count size) {
   const Count idx = thread_index();
-  if (idx < size) atomicAdd(&d_hist[d_input[idx] / d_N], 1);
+  if (idx >= size) return;
+  const GlobalIndex key = keys[idx];
+  rows[idx] = static_cast<Vertex>(key);
+  atomicAdd(&histogram[key >> 32], 1);
 }
 
-struct divide_by_N_32 {
-  __device__ Vertex operator()(GlobalIndex x) const {
-    return static_cast<Vertex>(x / (d_N / 32));
-  }
+struct UpperRow {
+  __device__ Vertex operator()(GlobalIndex x) const { return x >> 27; }
 };
 
-template <typename inT, typename outT>
-__global__ void modulo_N(const inT* in, outT* out, const Count size) {
+__global__ void unpack_upper(const GlobalIndex* keys, Vertex* cols, Count size) {
   const Count idx = thread_index();
-  if (idx < size) out[idx] = static_cast<outT>(in[idx] % d_N);
+  if (idx < size) cols[idx] = keys[idx] & ((1u << 27) - 1);
 }
 
-template <typename inT, typename outT>
-__global__ void modulo_N_32(const inT* in, outT* out, const Count size) {
+// Every mask contributes at least one warp. Sampling the prefix sum every
+// 32 warps bounds each inverse lookup to 32 adjacent masks (one warp load).
+__global__ void sample_rows(const WarpCount* offsets, Count size, Count* samples, Count n) {
   const Count idx = thread_index();
-  if (idx < size) out[idx] = static_cast<outT>(in[idx] % (d_N / 32));
+  if (idx < n) samples[idx] = binary_search_bounds(0u, size, offsets, WarpCount{idx} * 32);
 }
 
-__global__ void get_rows(const PackedEdge* d_cols_rows_zipped, Vertex* d_out, Count size) {
-  const Count idx = thread_index();
-  if (idx < size) d_out[idx] = static_cast<Vertex>(d_cols_rows_zipped[idx]);
-}
-
-__inline__ __device__ uint32_t warpSum32(uint32_t val) {
-  // full warp reduction
-  for (int offset = 16; offset > 0; offset /= 2) val += __shfl_down_sync(0xffffffff, val, offset);
-  return val;  // thread 0 has total sum
-}
+// All inputs shared by a warp in one aligned load.
+struct alignas(16) MaskWork {
+  Mask mask;
+  Vertex column;
+  Count begin, end;
+};
 
 __global__ void compute_binary_popcount_mma_9(
-    const Mask* d_mask_u, const Vertex* d_col_id_u, const Mask* d_mask_l, const Vertex* d_col_id_l,
-    const Count* d_set_ptr_l, const Vertex* d_idxs, TriangleCount* d_result, const Count* popc_array,
+    const MaskWork* work, const Mask* d_mask_l, const Vertex* d_col_id_l,
+    const Count* d_set_ptr_l, const Vertex* d_idxs, TriangleCount* d_result,
     Count compressed_size_u, const WarpCount* d_n_blocks_per_row, WarpCount total_num_warps,
-    const Count* d_i_values) {
+    const Count* samples) {
   const WarpCount real_idx = 4 * WarpCount{blockIdx.x} + threadIdx.y;
-  WarpCount idx;
-  if (real_idx >= total_num_warps)
-    idx = total_num_warps - 1;
-  else
-    idx = real_idx;
-
-  Count row = binary_search_bounds(0u, compressed_size_u, d_n_blocks_per_row, idx);
-  Count i = d_i_values[row];
-  WarpCount block_dim_x = (popc_array[i + 1] - popc_array[i] + 31ULL) / 32;
-  WarpCount block_x = block_dim_x - (d_n_blocks_per_row[row + 1] - idx);
+  const WarpCount idx = min(real_idx, total_num_warps - 1);
+  const Count base = samples[idx / 32];
+  const Count candidate = base + threadIdx.x;
+  const bool before = candidate < compressed_size_u && d_n_blocks_per_row[candidate] <= idx;
+  const Count row = base + __popc(__ballot_sync(0xffffffff, before)) - 1;
+  const MaskWork task = work[row];
+  const WarpCount remaining = d_n_blocks_per_row[row + 1] - idx;
 
   __align__(16) __shared__ Mask dA[32];
   __align__(16) __shared__ Mask dB[4 * 32];
   __align__(16) __shared__ int32_t dD[4 * 64];
 
   // Fill dA
-  const Count col = row;
-  if (threadIdx.x < 8 && threadIdx.y < 4)
-    dA[4 * threadIdx.x + threadIdx.y] = (threadIdx.x == 0 && real_idx == idx) ? d_mask_u[col] : 0;
+  if (threadIdx.x < 8)
+    dA[4 * threadIdx.x + threadIdx.y] = (threadIdx.x == 0 && real_idx == idx) ? task.mask : 0;
 
-  // Fill dB
-  if (threadIdx.x < 32 && threadIdx.y < 4) {
-    Count padding = ((32 - ((popc_array[i + 1] - popc_array[i]) & 31)) & 31);
-    const uint64_t idxx = popc_array[i] + 32 * block_x + threadIdx.x - padding;
-    const unsigned int unrolled_id = 32 * (threadIdx.x / 8) + 4 * (threadIdx.x % 8) + threadIdx.y;
-    if (popc_array[i] <= idxx && idxx < popc_array[i + 1] && real_idx == idx) {
-      const Vertex id = d_idxs[idxx];
-      const Vertex c = d_col_id_u[col];
-      NullableType<Count> result = binary_search(d_set_ptr_l[c], d_set_ptr_l[c + 1], d_col_id_l, id);
-      dB[unrolled_id] = !result.is_null ? d_mask_l[result.value] : 0;
-    } else
-      dB[unrolled_id] = 0;
-    __syncthreads();
+  // Count groups of 32 from the end. Unsigned underflow in the first
+  // partial group produces a large index rejected by the upper bound.
+  const WarpCount idxx = task.end + threadIdx.x - 32 * remaining;
+  const unsigned int unrolled_id = 32 * (threadIdx.x / 8) + 4 * (threadIdx.x % 8) + threadIdx.y;
+  Mask value = 0;
+  if (task.begin <= idxx && idxx < task.end && real_idx == idx) {
+    const Vertex id = d_idxs[idxx];
+    const Vertex c = task.column;
+    value = lookup_lower(id, d_set_ptr_l[c], d_set_ptr_l[c + 1], d_col_id_l, d_mask_l);
   }
+  dB[unrolled_id] = value;
+  __syncthreads();
 
   asm volatile(
       R"(
@@ -510,26 +516,10 @@ __global__ void compute_binary_popcount_mma_9(
 
   if (threadIdx.y == 0) {
     uint32_t val = dD[threadIdx.x % 8 + (threadIdx.x / 8) * 64];
-    val = warpSum32(val);
+    val = __reduce_add_sync(0xffffffff, val);
     if (threadIdx.x == 0) {
       atomicAdd(d_result, static_cast<TriangleCount>(val));
     }
-  }
-}
-
-__global__ void create_non_compact_mask_l(const PackedEdge* d_cols_rows_zipped, Mask* d_mask_l, const Count size) {
-  const Count idx = thread_index();
-  if (idx < size) {
-    Vertex c = static_cast<Vertex>(d_cols_rows_zipped[idx] >> 32);
-    d_mask_l[idx] = Mask{1} << (31 - c % 32);
-  }
-}
-
-__global__ void create_non_compact_mask_u(const PackedEdge* d_cols_rows_zipped, Mask* d_mask_u, const Count size) {
-  const Count idx = thread_index();
-  if (idx < size) {
-    Vertex r = static_cast<Vertex>(d_cols_rows_zipped[idx]);
-    d_mask_u[idx] = Mask{1} << (31 - r % 32);
   }
 }
 
@@ -576,14 +566,17 @@ __global__ void gather_popc_array(Count* popc_array, WarpCount* popc_long, Count
   }
 }
 
-__global__ void compute_n_blocks_per_row(WarpCount* popc_long, Count* d_set_ptr_u, Count* popc_array,
-                                         Count non_zero_rows, Count* d_i_values, Count size) {
+__global__ void build_work(WarpCount* offsets, const Count* row_ptr, const Count* row_end,
+                           Count num_rows, const Mask* masks, const Vertex* columns, MaskWork* work, Count size) {
   const Count idx = thread_index();
-  if (idx < size) {
-    Count i = binary_search_bounds(0u, non_zero_rows, d_set_ptr_u, idx);
-    d_i_values[idx] = i;
-    popc_long[idx] = (WarpCount{popc_array[i + 1]} - popc_long[idx] + 31) / 32;
-  }
+  if (idx >= size) return;
+  const Count i = binary_search_bounds(0u, num_rows, row_ptr, idx);
+  // Earlier groups contain smaller IDs, so they cannot close a triangle
+  // with an edge from this mask. Keep only the suffix starting at this group.
+  const Count begin = static_cast<Count>(offsets[idx]);
+  const Count end = row_end[i + 1];
+  work[idx] = {masks[idx], columns[idx], begin, end};
+  offsets[idx] = (end - begin + 31) / 32;
 }
 
 void print_summary(const Config& config, uint64_t total_num_blocks, float ms_preprocessing, float ms,
@@ -601,14 +594,20 @@ void print_summary(const Config& config, uint64_t total_num_blocks, float ms_pre
       config.input_file.c_str(), total_num_blocks, ms_preprocessing, ms, triangle_count);
 }
 
-void count_triangles(const std::vector<PackedEdge>& cols_rows_zipped, Count nnz, const Config& config, bool print_info) {
+void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Config& config, bool print_info) {
   if (nnz == 0) {
     if (print_info) print_summary(config, 0, 0, 0, 0);
     return;
   }
   PackedEdge* d_cols_rows_zipped;
   device_alloc(&d_cols_rows_zipped, nnz * sizeof(PackedEdge));
-  cudaMemcpy(d_cols_rows_zipped, cols_rows_zipped.data(), nnz * sizeof(PackedEdge), cudaMemcpyHostToDevice);
+  size_t offset = 0;
+  for (const auto& chunk : chunks) {
+    if (chunk.edges.empty()) continue;
+    cudaMemcpy(d_cols_rows_zipped + offset, chunk.edges.data(), chunk.edges.size() * sizeof(PackedEdge),
+               cudaMemcpyHostToDevice);
+    offset += chunk.edges.size();
+  }
 
   cudaEvent_t start, stop;
   cudaEventCreate(&start);
@@ -622,29 +621,24 @@ void count_triangles(const std::vector<PackedEdge>& cols_rows_zipped, Count nnz,
   device_alloc(&global_idxs, nnz * sizeof(GlobalIndex));
 
   // -------- MATRIX L -------- //
-  Mask* d_mask_l;
-  device_alloc(&d_mask_l, nnz * sizeof(Mask));
-  create_non_compact_mask_l<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, d_mask_l, nnz);
-  // create global_idxs
-  find_global_idxs<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, global_idxs, nnz);
-  // sort d_mask_l using global_idxs
-  radix_sort_pairs(global_idxs, d_mask_l, nnz);
-  // compress elements of mask_d_l_ with same global_idx using or operation
-  const Count compressed_size_l = compress_mask(global_idxs, d_mask_l, nnz, Or_Custom{});
+  build_lower<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, global_idxs, nnz);
+  radix_sort(global_idxs, nnz, 5);
+  auto [lower_keys, d_mask_l, compressed_size_l] = reduce_by_key(
+      thrust::make_transform_iterator(global_idxs, LowerKey{}),
+      thrust::make_transform_iterator(global_idxs, LowerMask{}), nnz, Or_Custom{});
+  device_free(global_idxs);
+  global_idxs = lower_keys;
   // create d_row_id_l
   Vertex* d_row_id_l;
   device_alloc(&d_row_id_l, compressed_size_l * sizeof(Vertex));
-  modulo_N<<<blocks(compressed_size_l, 256), 256>>>(global_idxs, d_row_id_l, compressed_size_l);  // compressed rows
   // create d_set_ptr_l
   Count* d_set_ptr_l;
   device_alloc(&d_set_ptr_l, (N / 32 + 1) * sizeof(Count));
   cudaMemset(d_set_ptr_l, 0, (N / 32 + 1) * sizeof(Count));
-  compute_histogram_l<<<blocks(compressed_size_l, 256), 256>>>(
-      global_idxs, d_set_ptr_l + 1, compressed_size_l);
+  unpack_lower<<<blocks(compressed_size_l, 256), 256>>>(global_idxs, d_row_id_l, d_set_ptr_l + 1, compressed_size_l);
   inclusive_sum(d_set_ptr_l + 1, d_set_ptr_l + 1, N / 32);
-  // -------- MATRIX L -------- //
 
-  // PURGE ROWS WITH EXACTLY ONE 1
+  // Rows with fewer than two neighbors cannot close a triangle.
   uint8_t* d_mask;
   device_alloc(&d_mask, nnz * sizeof(uint8_t));
   flag_non_singletons<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, d_mask, nnz);
@@ -676,33 +670,25 @@ void count_triangles(const std::vector<PackedEdge>& cols_rows_zipped, Count nnz,
   // Create d_mask_u
   Mask* d_mask_u;
   device_alloc(&d_mask_u, nnz * sizeof(Mask));
-  create_non_compact_mask_u<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, d_mask_u, nnz);
-  // Create d_idxs
   Vertex* d_idxs;
   device_alloc(&d_idxs, nnz * sizeof(Vertex));
-  get_rows<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, d_idxs, nnz);
-  // Create global_idxs_u
-  find_global_idxs_u<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, global_idxs, nnz);
+  // Stable selection preserves packed edge order. Right-shifting by five
+  // preserves it too, so equal upper keys are already consecutive.
+  build_upper<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, global_idxs, d_mask_u, d_idxs, nnz);
   device_free(d_cols_rows_zipped);
-  // Sort d_mask_u using global_idxs
-  radix_sort_pairs(global_idxs, d_mask_u, nnz);
-  // Compress elements of mask_d_u_ with SAME global_idx using OR operation
   const Count compressed_size_u = compress_mask(global_idxs, d_mask_u, nnz, Or_Custom{});
   // Create d_col_id_u
   Vertex* d_col_id_u;
   device_alloc(&d_col_id_u, compressed_size_u * sizeof(Vertex));
-  modulo_N_32<<<blocks(compressed_size_u, 256), 256>>>(global_idxs, d_col_id_u, compressed_size_u);  // Compressed cols
+  unpack_upper<<<blocks(compressed_size_u, 256), 256>>>(global_idxs, d_col_id_u, compressed_size_u);  // Compressed cols
   // Create d_set_ptr_u
   Count* d_set_ptr_u;
   // One offset per nonempty row plus the sentinel, even for sparse high-ID graphs.
   device_alloc(&d_set_ptr_u, (std::min(N, compressed_size_u) + 1) * sizeof(Count));
-  Count non_zero_rows =
-      run_length_encode(  // We use RLE instead of histogram to ignore ZEROs in rows (which are completely unnecessary)
-          thrust::make_transform_iterator(global_idxs, divide_by_N_32()),  // Compressed rows (no need to store them)
-          d_set_ptr_u, compressed_size_u);
+  const Count non_zero_rows = run_length_encode(
+      thrust::make_transform_iterator(global_idxs, UpperRow{}), d_set_ptr_u, compressed_size_u);
   device_free(global_idxs);
   complete_sum(d_set_ptr_u, d_set_ptr_u, non_zero_rows);
-  // -------- MATRIX U -------- //
 
   WarpCount* popc_long;
   device_alloc(&popc_long, (compressed_size_u + 1) * sizeof(WarpCount));
@@ -711,16 +697,25 @@ void count_triangles(const std::vector<PackedEdge>& cols_rows_zipped, Count nnz,
   Count* popc_array;
   device_alloc(&popc_array, (non_zero_rows + 1) * sizeof(Count));
   gather_popc_array<<<blocks(non_zero_rows + 1, 256), 256>>>(popc_array, popc_long, d_set_ptr_u, non_zero_rows + 1);
-  // Create d_i_values
-  Count* d_i_values;
-  device_alloc(&d_i_values, compressed_size_u * sizeof(Count));
-  compute_n_blocks_per_row<<<blocks(compressed_size_u, 256), 256>>>(popc_long, d_set_ptr_u, popc_array, non_zero_rows,
-                                                                    d_i_values, compressed_size_u);
+  MaskWork* work;
+  device_alloc(&work, compressed_size_u * sizeof(MaskWork));
+  build_work<<<blocks(compressed_size_u, 256), 256>>>(popc_long, d_set_ptr_u, popc_array, non_zero_rows,
+                                                     d_mask_u, d_col_id_u, work, compressed_size_u);
+  device_free(d_mask_u);
+  device_free(d_col_id_u);
+  device_free(d_set_ptr_u);
+  device_free(popc_array);
   complete_sum(popc_long, popc_long, compressed_size_u);
   WarpCount* d_n_blocks_per_row = popc_long;
   WarpCount total_num_warps;
   cudaMemcpy(&total_num_warps, d_n_blocks_per_row + compressed_size_u, sizeof(WarpCount), cudaMemcpyDeviceToHost);
   uint64_t total_num_blocks = (total_num_warps + 3ULL) / 4ULL;  // A block will be 4 warps
+
+  if (total_num_blocks > INT_MAX) throw std::logic_error("Grid size exceeds INT_MAX");
+  const Count num_samples = static_cast<Count>((total_num_warps + 31) / 32);
+  Count* samples;
+  device_alloc(&samples, num_samples * sizeof(Count));
+  sample_rows<<<blocks(num_samples, 256), 256>>>(d_n_blocks_per_row, compressed_size_u, samples, num_samples);
 
   cudaEventRecord(stop);
   cudaEventSynchronize(stop);
@@ -731,33 +726,33 @@ void count_triangles(const std::vector<PackedEdge>& cols_rows_zipped, Count nnz,
   device_alloc(&d_result, sizeof(TriangleCount));
   cudaMemset(d_result, 0, sizeof(TriangleCount));
 
-  if (total_num_blocks > INT_MAX) throw std::logic_error("Grid size exceeds INT_MAX");
   dim3 threadsPerBlock(32, 4);
 
   cudaEventRecord(start);
   if (total_num_blocks > 0) {
     compute_binary_popcount_mma_9<<<static_cast<unsigned int>(total_num_blocks), threadsPerBlock>>>(
-        d_mask_u, d_col_id_u, d_mask_l, d_row_id_l, d_set_ptr_l, d_idxs, d_result, popc_array,
-        compressed_size_u, d_n_blocks_per_row, total_num_warps, d_i_values);
+        work, d_mask_l, d_row_id_l, d_set_ptr_l, d_idxs, d_result,
+        compressed_size_u, d_n_blocks_per_row, total_num_warps, samples);
   }
   cudaEventRecord(stop);
-  cudaEventSynchronize(stop);
+  const cudaError_t status = cudaEventSynchronize(stop);
+  if (status != cudaSuccess) {
+    std::cerr << "Triangle kernel failed: " << cudaGetErrorString(status) << '\n';
+    std::exit(EXIT_FAILURE);
+  }
   float ms = 0.0f;
   cudaEventElapsedTime(&ms, start, stop);
 
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
 
-  device_free(d_mask_u);
-  device_free(d_col_id_u);
-  device_free(d_set_ptr_u);
-  device_free(popc_array);
+  device_free(work);
   device_free(d_idxs);
   device_free(d_mask_l);
   device_free(d_row_id_l);
   device_free(d_set_ptr_l);
   device_free(d_n_blocks_per_row);
-  device_free(d_i_values);
+  device_free(samples);
 
   cudaMemcpy(&triangle_count, d_result, sizeof(TriangleCount), cudaMemcpyDeviceToHost);
   device_free(d_result);
@@ -769,19 +764,12 @@ void count_triangles(const std::vector<PackedEdge>& cols_rows_zipped, Count nnz,
   }
 }
 
-void allocate_memory(void) {
+// Grow on demand during warmup and reuse the pool for the measured run.
+void configure_memory_pool() {
   cudaMemPool_t mempool;
   cudaDeviceGetDefaultMemPool(&mempool, 0);
   uint64_t threshold = UINT64_MAX;
   cudaMemPoolSetAttribute(mempool, cudaMemPoolAttrReleaseThreshold, &threshold);
-  // Allocate all GPU into the memory pool
-  uint8_t* ptr;
-  size_t free_byte, total_byte;
-  cudaMemGetInfo(&free_byte, &total_byte);
-  // Leave safety margin (5% is enough, usually)
-  size_t to_allocate = free_byte * 0.95;
-  device_alloc(&ptr, to_allocate);
-  device_free(ptr);
 }
 
 int main(int argc, char* argv[]) {
@@ -791,30 +779,29 @@ int main(int argc, char* argv[]) {
 
   Config config = program_options(argc, argv);
   std::cout << "Reading data from " << config.input_file << "...\n";
-  std::vector<PackedEdge> cols_rows_zipped;
+  // Overlap CUDA context creation with file I/O.
+  auto context = std::async(std::launch::async, [] { return cudaFree(nullptr); });
+  std::vector<EdgeChunk> chunks;
+  Count nnz;
   try {
-    read_mtx(config.input_file, cols_rows_zipped);
+    nnz = read_mtx(config.input_file, chunks);
   } catch (const std::exception& error) {
     std::cerr << "Input error: " << error.what() << '\n';
     return EXIT_FAILURE;
   }
-  const Count nnz = static_cast<Count>(cols_rows_zipped.size());
-
-  cudaFree(0);  // Force creation of context
-  cudaDeviceSynchronize();
-  allocate_memory();
-  const cudaError_t status = cudaMemcpyToSymbol(d_N, &N, sizeof(N));
+  const cudaError_t status = context.get();
   if (status != cudaSuccess) {
-    std::cerr << "Cannot set matrix dimension: " << cudaGetErrorString(status) << '\n';
+    std::cerr << "CUDA initialization failed: " << cudaGetErrorString(status) << '\n';
     return EXIT_FAILURE;
   }
+  configure_memory_pool();
 
   // Warmup
-  count_triangles(cols_rows_zipped, nnz, config, false);
+  count_triangles(chunks, nnz, config, false);
 
   // Benchmark
   cudaProfilerStart();
-  count_triangles(cols_rows_zipped, nnz, config, true);
+  count_triangles(chunks, nnz, config, true);
   cudaProfilerStop();
 
   return 0;

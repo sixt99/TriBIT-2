@@ -8,7 +8,7 @@ CUDA_VERSION      ?= 12.8
 SINGLE_TARGET     := tribit
 SINGLE_SOURCE     := src/single_gpu/tribit.cu
 
-SINGLE_NVCC_FLAGS := -std=c++20 \
+SINGLE_NVCC_FLAGS := -std=c++20 -Xcompiler -pthread \
                      --extended-lambda \
                      -O3 \
                      -arch=compute_90 \

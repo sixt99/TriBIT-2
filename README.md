@@ -68,6 +68,10 @@ If using the `.sif` file:
 singularity exec --nv tribit.sif /app/./tribit -i wiki-Vote.mtx
 ```
 
+The single-GPU executable reads a seekable Matrix Market file using up to 16 CPU workers, limited by CPU affinity and file size. The reported preprocessing and kernel times exclude file loading, host-to-device transfers and warmup. Use `time ./tribit -i wiki-Vote.mtx` to measure the full run.
+
+After `make single`, run `python3 tests/single_gpu.py` on a GPU node to compare small graphs against a CPU triangle counter and check input boundaries.
+
 ## 5. Run Multi-GPU TriBIT
 
 An example is provided in `tribit_multi_gpu.sh`. Launch it with
