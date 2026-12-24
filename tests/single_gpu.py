@@ -49,6 +49,17 @@ if __name__ == "__main__":
     check("singleton", 2, [(1, 2)])
     check("empty column groups", 130, [(1, 2), (1, 66), (1, 129), (2, 66)])
     check("dense", 133, list(combinations(range(1, 134), 2)))
+    # More than 32K unique edges, with empty source groups and a partial
+    # group. The segmented sort must preserve destination order within a row.
+    clique = list(combinations([*range(1, 134), *range(514, 649)], 2))
+    rng.shuffle(clique)
+    check("segmented source sort", 1024, clique + clique[::7])
+    # Pad the input with duplicates to retain the original vertex order and
+    # engage the bitmap index. Cluster rows with colliding bits in sparse
+    # buckets, including misses and hits more than 16 rows from a bucket end.
+    cluster = [(1, 33)] + [(1, b) for b in range(3601, 3681)]
+    cluster += [(33, b) for b in range(3601, 3681) if b % 3]
+    check("sparse bucket collisions", 3904, cluster + [(1, 33)] * (3904 - len(cluster)))
     for n in (31, 32, 33, 65, 256, 1025):
         edges = [(rng.randint(1, n), rng.randint(1, n)) for _ in range(12 * n)]
         check(f"random {n}", n, edges)
@@ -57,6 +68,11 @@ if __name__ == "__main__":
     hubs = [(a, b) for a in range(1, 21) for b in range(1025, 2049)]
     rng.shuffle(hubs)
     check("skewed", 2048, hubs + [(b, a) for a, b in hubs[::3]] + [(1, 2), (1025, 1026)])
+    # Enough nonlocal, degree-ranked upper masks to sort work by column.
+    grouped = [(v, h) for v in range(8193, 50001) for h in rng.sample(range(1, 4097), 3)]
+    grouped += [(a, a + 1) for a in range(1, 4096)]
+    rng.shuffle(grouped)
+    check("column grouping", 50000, grouped)
     # Keep nearby IDs in 32-vertex groups, including the last partial group.
     local = list(combinations(range(1, 210), 2))
     local += [(a, b) for a in range(1, 65) for b in (16385, 16417, 20001)]
