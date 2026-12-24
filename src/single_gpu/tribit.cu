@@ -43,7 +43,7 @@ constexpr Count max_edges = INT_MAX;
 // Stripe hot atomic updates across 32 KiB and reduce once per launch.
 constexpr Count partial_count = 4096;
 constexpr unsigned warps_per_block = 4;
-__host__ __device__ constexpr unsigned masks_per_warp(bool degree_ranked) { return degree_ranked ? 1 : 4; }
+constexpr unsigned shared_width = 4;
 
 Vertex N;
 
@@ -108,7 +108,9 @@ __device__ Bucket bucket(Vertex id, Vertex col, Count first, Count last, Vertex 
   const Count dense = span - sparse;
   const Vertex base = col << 5;
   const Count group = degree_ranked ? (n - 1 - id) >> 5 : (id - base) >> 5;
-  if (group < dense) return {degree_ranked ? last - 1 - group : first + group, true};
+  // Use exact buckets everywhere if every remaining group fits.
+  if (group < dense || span >= (n >> 5) - col)
+    return {degree_ranked ? last - 1 - group : first + group, true};
   // Only reached when the exact groups leave a nonempty range. Scaling
   // the remaining IDs by a power of two preserves sorted order.
   const Vertex range = n - base - (dense << 5);
@@ -116,14 +118,25 @@ __device__ Bucket bucket(Vertex id, Vertex col, Count first, Count last, Vertex 
   return {(degree_ranked ? first : first + dense) + __umulhi(x << __clz(range), sparse), false};
 }
 
+// Each column owns two words per compressed row. If these cover its
+// entire suffix, store masks directly and leave absent rows zeroed.
+__device__ bool direct_column(Vertex col, Count span, Vertex n) {
+  return 2 * span >= n - (col << 5);
+}
+
 template <bool degree_ranked>
-__global__ void index_lower(const GlobalIndex* keys, const Count* ptr, uint2* directory, Count size, Vertex n) {
+__global__ void index_lower(const Mask* masks, const GlobalIndex* keys, const Count* ptr,
+                            uint2* directory, Count size, Vertex n) {
   const Count i = thread_index();
   if (i >= size) return;
   const GlobalIndex key = keys[i];
   const Vertex col = key >> 32;
   const Vertex id = static_cast<Vertex>(key);
   const Count first = ptr[col], last = ptr[col + 1];
+  if (degree_ranked && direct_column(col, last - first, n)) {
+    reinterpret_cast<Mask*>(directory + first)[id - (col << 5)] = masks[i];
+    return;
+  }
   const Count b = bucket<degree_ranked>(id, col, first, last, n).index;
   atomicMax(&directory[b].x, i + 1);
   atomicOr(&directory[b].y, 1u << (id & 31));
@@ -312,17 +325,25 @@ __global__ void pack_lower(const PackedEdge* input, PackedEdge* edges, Count siz
   edges[idx] = (PackedEdge{c & ~31u} << bits) | (PackedEdge{r} << 5) | (c & 31);
 }
 
-__global__ void restore_edges(PackedEdge* edges, Count size, unsigned bits, Count* histogram) {
-  const Count idx = thread_index();
-  if (idx >= size) return;
-  const PackedEdge key = edges[idx];
+// The global sort restores [source | destination] before sorting (bits=0
+// for its consumers). The segmented sort leaves the lower keys packed.
+__device__ PackedEdge unpack_edge(PackedEdge key, unsigned bits) {
+  if (!bits) return key;
   const Vertex c = ((key >> bits) & ~31u) | (key & 31);
   const Vertex r = (key >> 5) & ((PackedEdge{1} << bits) - 1);
-  edges[idx] = (PackedEdge{c} << 32) | r;
-  if (histogram) {
-    const unsigned peers = __match_any_sync(__activemask(), c >> 5);
-    if ((threadIdx.x & 31) == __ffs(peers) - 1) atomicAdd(histogram + (c >> 5), __popc(peers));
-  }
+  return (PackedEdge{c} << 32) | r;
+}
+
+__global__ void restore_edges(PackedEdge* edges, Count size, unsigned bits) {
+  const Count idx = thread_index();
+  if (idx < size) edges[idx] = unpack_edge(edges[idx], bits);
+}
+
+__global__ void group_ends(const PackedEdge* edges, Count size, unsigned bits, Count* ends) {
+  const Count i = thread_index();
+  if (i >= size) return;
+  const Vertex group = edges[i] >> (bits + 5);
+  if (i + 1 == size || edges[i + 1] >> (bits + 5) != group) ends[group] = i + 1;
 }
 
 struct LowerKey {
@@ -335,32 +356,59 @@ struct LowerKey {
 };
 
 struct LaneMask {
-  __device__ Mask operator()(GlobalIndex key) const { return Mask{1} << (31 - (key & 31)); }
+  unsigned shift = 0;
+  __device__ Mask operator()(GlobalIndex key) const { return Mask{1} << (31 - ((key >> shift) & 31)); }
 };
 
 struct UpperKey {
-  __device__ GlobalIndex operator()(PackedEdge edge) const { return edge >> 5; }
+  unsigned bits;
+  __device__ GlobalIndex operator()(PackedEdge edge) const {
+    return unpack_edge(edge, bits) >> 5;
+  }
 };
 
-__global__ void extract_neighbors(const PackedEdge* edges, Vertex* neighbors, Count* row_ends, Count size) {
+__global__ void extract_neighbors(const PackedEdge* edges, Vertex* neighbors, Count* row_ends,
+                                 Count size, unsigned bits) {
   const Count idx = thread_index();
   if (idx >= size) return;
-  const PackedEdge edge = edges[idx];
+  const PackedEdge edge = unpack_edge(edges[idx], bits);
   neighbors[idx] = static_cast<Vertex>(edge);
   const Vertex row = edge >> 32;
-  if (row_ends && (idx + 1 == size || edges[idx + 1] >> 32 != row))
+  if (row_ends && (idx + 1 == size || (unpack_edge(edges[idx + 1], bits) >> 32) != row))
     row_ends[row] = idx + 1;
 }
 
-template <typename T>
-__host__ Count unique(T*& d_in, Count num_items) {
+// Once sorted, a single adjacent match requires full compaction. Stop
+// each block on its first match so duplicate-heavy inputs cost little.
+__global__ void detect_duplicates(const PackedEdge* edges, Count size, Count* duplicate) {
+  for (Count base = blockIdx.x * blockDim.x; base < size - 1; base += gridDim.x * blockDim.x) {
+    const Count i = base + threadIdx.x;
+    if (__syncthreads_or(i + 1 < size && edges[i] == edges[i + 1])) {
+      if (threadIdx.x == 0) atomicExch(duplicate, 1u);
+      return;
+    }
+  }
+}
+
+Count unique(PackedEdge*& d_in, Count num_items) {
   void* d_temp_storage = nullptr;
   size_t temp_storage_bytes = 0;
 
-  T* d_out;
-  device_alloc(&d_out, num_items * sizeof(T));
   Count* d_num_selected;
   device_alloc(&d_num_selected, sizeof(Count));
+  if (num_items >= 1000000) {
+    cudaMemset(d_num_selected, 0, sizeof(Count));
+    detect_duplicates<<<4096, 256>>>(d_in, num_items, d_num_selected);
+    Count found;
+    const auto status = cudaMemcpy(&found, d_num_selected, sizeof(Count), cudaMemcpyDeviceToHost);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    if (!found) {
+      device_free(d_num_selected);
+      return num_items;
+    }
+  }
+  PackedEdge* d_out;
+  device_alloc(&d_out, num_items * sizeof(PackedEdge));
 
   cub::DeviceSelect::Unique(d_temp_storage, temp_storage_bytes, d_in, d_out, d_num_selected, num_items);
   device_alloc(&d_temp_storage, temp_storage_bytes);
@@ -389,31 +437,41 @@ void radix_sort(PackedEdge*& input, Count size, int first_bit, int end_bit) {
   input = keys.Current();
 }
 
-void sort_upper(PackedEdge*& edges, Count size, unsigned bits) {
+void fill_empty_groups(Count* ends, Count groups) {
+  void* temp = nullptr;
+  size_t bytes = 0;
+  cub::DeviceScan::InclusiveScan(temp, bytes, ends, ends, cub::Max{}, groups);
+  device_alloc(&temp, bytes);
+  cub::DeviceScan::InclusiveScan(temp, bytes, ends, ends, cub::Max{}, groups);
+  device_free(temp);
+}
+
+unsigned sort_upper(PackedEdge*& edges, Count size, unsigned bits) {
   const Count groups = N / 32;
   // For short segments, a global stable radix sort costs less than building
   // offsets. Large segments only need the five within-group source bits.
   if (size / groups < 320 || size < 32768) {
-    restore_edges<<<blocks(size, 256), 256>>>(edges, size, bits, nullptr);
+    restore_edges<<<blocks(size, 256), 256>>>(edges, size, bits);
     radix_sort(edges, size, 32, 32 + bits);
-    return;
+    return 0;
   }
   Count* offsets;
   device_alloc(&offsets, (groups + 1) * sizeof(Count));
   cudaMemset(offsets, 0, (groups + 1) * sizeof(Count));
-  restore_edges<<<blocks(size, 256), 256>>>(edges, size, bits, offsets + 1);
-  inclusive_sum(offsets + 1, offsets + 1, groups);
+  group_ends<<<blocks(size, 256), 256>>>(edges, size, bits, offsets + 1);
+  fill_empty_groups(offsets + 1, groups);
   PackedEdge* output;
   device_alloc(&output, size * sizeof(PackedEdge));
   void* temp = nullptr;
   size_t bytes = 0;
-  cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, edges, output, size, groups, offsets, offsets + 1, 32, 37);
+  cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, edges, output, size, groups, offsets, offsets + 1, 0, 5);
   device_alloc(&temp, bytes);
-  cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, edges, output, size, groups, offsets, offsets + 1, 32, 37);
+  cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, edges, output, size, groups, offsets, offsets + 1, 0, 5);
   device_free(offsets);
   device_free(temp);
   device_free(edges);
   edges = output;
+  return bits;
 }
 
 struct Or_Custom {
@@ -455,12 +513,14 @@ __host__ std::tuple<GlobalIndex*, Mask*, Count> reduce_by_key(keysinputiteratort
   return {d_keys_out, d_values_out, num_runs_out};
 }
 
-__global__ void unpack_lower(const GlobalIndex* keys, Vertex* rows, Count* histogram, Count size) {
+__global__ void unpack_lower(const GlobalIndex* keys, Vertex* rows, Count* ends, Count size) {
   const Count idx = thread_index();
   if (idx >= size) return;
   const GlobalIndex key = keys[idx];
   rows[idx] = static_cast<Vertex>(key);
-  atomicAdd(&histogram[key >> 32], 1);
+  // Sorted columns have one writer each. A prefix maximum fills gaps.
+  const Vertex col = key >> 32;
+  if (idx + 1 == size || (keys[idx + 1] >> 32) != col) ends[col] = idx + 1;
 }
 
 struct alignas(16) MaskWork {
@@ -470,13 +530,12 @@ struct alignas(16) MaskWork {
 };
 
 // A warp uses four 32-bit words for each 128-bit Tensor Core operand.
-// Short searches share a warp across four independent upper masks. With
-// degree-ordered vertices a single mask gets all 32 lanes for its longer list.
-template <bool degree_ranked, bool indexed = true>
+// Each quartet repeats the same four masks or the same single mask.
+template <bool degree_ranked, bool indexed = true, unsigned width = degree_ranked ? 1 : shared_width>
 __global__ void count_masks(const MaskWork* work, const Mask* lower_masks, const Vertex* rows,
                             const Count* ptr, const Vertex* neighbors, TriangleCount* partials,
                             Count size, const uint2* directory, Vertex n) {
-  constexpr unsigned width = masks_per_warp(degree_ranked);
+  static_assert(width == 1 || width == 4);
   const unsigned lane = threadIdx.x;
   const Count index = (blockIdx.x * blockDim.y + threadIdx.y) * width + lane % width;
   const MaskWork task = index < size ? work[index] : MaskWork{};
@@ -490,6 +549,8 @@ __global__ void count_masks(const MaskWork* work, const Mask* lower_masks, const
       const Vertex id = neighbors[i];
       if constexpr (!indexed) {
         value = lookup_lower(id, first, last, rows, lower_masks);
+      } else if (degree_ranked && direct_column(col, last - first, n)) {
+        value = reinterpret_cast<const Mask*>(directory + first)[id - (col << 5)];
       } else {
         const Bucket b = bucket<degree_ranked>(id, col, first, last, n);
         const uint2 hit = directory[b.index];
@@ -795,14 +856,14 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
       thrust::make_transform_iterator(d_cols_rows_zipped, LaneMask{}), nnz, Or_Custom{});
   // Equal source IDs are already ordered by destination within each
   // group. A stable sort on the source alone gives lexicographic order.
-  sort_upper(d_cols_rows_zipped, nnz, bits);
+  const unsigned packed_bits = sort_upper(d_cols_rows_zipped, nnz, bits);
   Vertex* d_row_id_l;
   device_alloc(&d_row_id_l, compressed_size_l * sizeof(Vertex));
   Count* d_set_ptr_l;
   device_alloc(&d_set_ptr_l, (N / 32 + 1) * sizeof(Count));
   cudaMemset(d_set_ptr_l, 0, (N / 32 + 1) * sizeof(Count));
   unpack_lower<<<blocks(compressed_size_l, 256), 256>>>(lower_keys, d_row_id_l, d_set_ptr_l + 1, compressed_size_l);
-  inclusive_sum(d_set_ptr_l + 1, d_set_ptr_l + 1, N / 32);
+  fill_empty_groups(d_set_ptr_l + 1, N / 32);
 
   const bool degree_ranked = ordering == Ordering::vertices;
   uint2* directory = nullptr;
@@ -811,7 +872,8 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     device_alloc(&directory, bytes);
     cudaMemset(directory, 0, bytes);
     const auto build_index = degree_ranked ? index_lower<true> : index_lower<false>;
-    build_index<<<blocks(compressed_size_l, 256), 256>>>(lower_keys, d_set_ptr_l, directory, compressed_size_l, N);
+    build_index<<<blocks(compressed_size_l, 256), 256>>>(
+        d_mask_l, lower_keys, d_set_ptr_l, directory, compressed_size_l, N);
   }
   device_free(lower_keys);
 
@@ -823,10 +885,10 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   const bool dense = N <= nnz;
   Count* row_ends = nullptr;
   if (dense) device_alloc(&row_ends, N * sizeof(Count));
-  extract_neighbors<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, d_idxs, row_ends, nnz);
+  extract_neighbors<<<blocks(nnz, 256), 256>>>(d_cols_rows_zipped, d_idxs, row_ends, nnz, packed_bits);
   auto [upper_keys, d_mask_u, compressed_size_u] = reduce_by_key(
-      thrust::make_transform_iterator(d_cols_rows_zipped, UpperKey{}),
-      thrust::make_transform_iterator(d_cols_rows_zipped, LaneMask{}), nnz, Or_Custom{});
+      thrust::make_transform_iterator(d_cols_rows_zipped, UpperKey{packed_bits}),
+      thrust::make_transform_iterator(d_cols_rows_zipped, LaneMask{packed_bits ? 5u : 0u}), nnz, Or_Custom{});
   device_free(d_cols_rows_zipped);
   Count* ends;
   device_alloc(&ends, compressed_size_u * sizeof(Count));
@@ -846,9 +908,13 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   device_free(d_mask_u);
   // Long lists with scattered IDs benefit from reusing one lower column
   // across nearby warps. Short or already local lists rarely repay the sort.
-  if (degree_ranked && resident && compressed_size_u >= 65536)
-    group_work(work, compressed_size_u, bits);
-  const unsigned total_num_blocks = blocks(compressed_size_u, warps_per_block * masks_per_warp(degree_ranked));
+  const bool grouped = degree_ranked && resident && compressed_size_u >= 65536;
+  if (grouped) group_work(work, compressed_size_u, bits);
+  // Weak compression leaves many independent masks. Give four of them
+  // a warp once sorted by column, otherwise favor long degree-ranked lists.
+  const bool share = grouped && compressed_size_u >= nnz - nnz / 5;
+  const unsigned width = degree_ranked && !share ? 1 : shared_width;
+  const unsigned total_num_blocks = blocks(compressed_size_u, warps_per_block * width);
 
   cudaEventRecord(stop);
   cudaEventSynchronize(stop);
@@ -860,9 +926,10 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   cudaMemset(d_result, 0, partial_count * sizeof(TriangleCount));
 
   const dim3 threads(32, warps_per_block);
-  const auto kernel = degree_ranked
+  auto kernel = degree_ranked
       ? (directory ? count_masks<true> : count_masks<true, false>)
       : (directory ? count_masks<false> : count_masks<false, false>);
+  if (share) kernel = count_masks<true, true, shared_width>;
   cudaEventRecord(start);
   kernel<<<total_num_blocks, threads>>>(work, d_mask_l, d_row_id_l, d_set_ptr_l, d_idxs, d_result,
                                        compressed_size_u, directory, N);

@@ -94,5 +94,13 @@ if __name__ == "__main__":
     high = 2**32 - 32
     check("high IDs", high, list(combinations([1, 2**31 + 1, high - 32, high], 2)))
     check("parallel input", 128, list(combinations(range(1, 65), 2)), repeats=600)
+    # Cross the duplicate detector's first grid stride. One internal edge
+    # closes a triangle with every vertex in the other partition.
+    bipartite = [(i, j) for i in range(1, 1025) for j in range(1025, 2049)]
+    bipartite.append((1023, 1024))
+    check("large unique input", 2048, bipartite)
+    # A late duplicate must also leave offsets for subsequent rows intact.
+    bipartite.extend([(2048, 1024), (2046, 2047), (2046, 2048), (2047, 2048)])
+    check("late reversed duplicate", 2048, bipartite)
     check("invalid dimension", high + 1, [], error="padded")
     check("invalid ID", 4, [(1, 5)], error="invalid vertex")
