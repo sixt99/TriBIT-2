@@ -77,13 +77,7 @@ python3 download/download_data_single.py --input download/graphs_subset.txt --ou
 ```
 - Downloads 15.55 GiB.
 
-For the full single-GPU collection, set `--input` to `download/graphs.txt`. It includes all 20 matrices in `download/graphs_large.txt`. To download only those 20, run this from `artifact/` with `ssgetpy` installed.
-
-```bash
-python3 download/download_data_single.py --input download/graphs_large.txt --output data
-```
-
-These matrices require substantial disk space for both the archives and extracted files. Some may exceed the single-GPU implementation’s memory or index limits.
+For the full single-GPU collection, set `--input` to `download/graphs.txt`. Allow space for both the archives and extracted files. Some matrices may exceed the single-GPU implementation’s memory or index limits.
 
 ### Multi-GPU (Large Web Graphs)
 ATTENTION: Before downloading the Large Web Graphs, please make sure you have 32 H100 GPUs across 8 nodes, with SLURM correctly configured. Otherwise, please do not download these matrices, and focus solely on the Single-GPU experiments.
