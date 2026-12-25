@@ -149,6 +149,12 @@ if __name__ == "__main__":
     hubs = [(a, b) for a in range(1, 21) for b in range(1025, 2049)]
     rng.shuffle(hubs)
     check("skewed", 2048, hubs + [(b, a) for a, b in hubs[::3]] + [(1, 2), (1025, 1026)])
+    # High endpoint skew and a long run of adjacent edges. The star
+    # leaves disappear, while two triangles survive. Reversals can keep
+    # a leaf in the filtered input but must not add triangles.
+    star = [(1, i) for i in range(2, 65537)]
+    check("leaf pruning", 65536, star + [(2, 3), (4, 5), (3, 2), (6, 1)])
+    check("star with duplicate", 65536, star + [(65536, 1)])
     # Enough nonlocal, degree-ranked upper masks to sort work by column.
     grouped = [(v, h) for v in range(8193, 50001) for h in rng.sample(range(1, 4097), 3)]
     grouped += [(a, a + 1) for a in range(1, 4096)]

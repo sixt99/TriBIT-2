@@ -454,20 +454,37 @@ bool check_edges(const PackedEdge* edges, Count size) {
   return !bad;
 }
 
-Count unique(PackedEdge*& d_in, Count num_items) {
+// A batched traversal keeps both edge buffers through sorting and
+// deduplication. Otherwise return unused buffers to the pool immediately.
+struct EdgeScratch {
+  PackedEdge* alternate = nullptr;
+
+  PackedEdge* acquire(Count size) const {
+    if (alternate) return alternate;
+    PackedEdge* output;
+    device_alloc(&output, size * sizeof(PackedEdge));
+    return output;
+  }
+
+  void release(PackedEdge* unused) {
+    if (alternate) alternate = unused;
+    else device_free(unused);
+  }
+};
+
+Count unique(PackedEdge*& d_in, Count num_items, EdgeScratch& scratch) {
   if (num_items >= 1000000 && check_edges<false>(d_in, num_items)) return num_items;
   void* d_temp_storage = nullptr;
   size_t temp_storage_bytes = 0;
   Count* d_num_selected;
   device_alloc(&d_num_selected, sizeof(Count));
-  PackedEdge* d_out;
-  device_alloc(&d_out, num_items * sizeof(PackedEdge));
+  PackedEdge* d_out = scratch.acquire(num_items);
 
   cub::DeviceSelect::Unique(d_temp_storage, temp_storage_bytes, d_in, d_out, d_num_selected, num_items);
   device_alloc(&d_temp_storage, temp_storage_bytes);
   cub::DeviceSelect::Unique(d_temp_storage, temp_storage_bytes, d_in, d_out, d_num_selected, num_items);
   device_free(d_temp_storage);
-  device_free(d_in);
+  scratch.release(d_in);
   d_in = d_out;
 
   Count h_count;
@@ -476,16 +493,16 @@ Count unique(PackedEdge*& d_in, Count num_items) {
   return h_count;
 }
 
-void radix_sort(PackedEdge*& input, Count size, int first_bit, int end_bit) {
+void radix_sort(PackedEdge*& input, Count size, int first_bit, int end_bit,
+                EdgeScratch& scratch) {
   void* temp = nullptr;
   size_t bytes = 0;
-  PackedEdge* output;
-  device_alloc(&output, size * sizeof(PackedEdge));
+  PackedEdge* output = scratch.acquire(size);
   cub::DoubleBuffer<PackedEdge> keys(input, output);
   cub::DeviceRadixSort::SortKeys(temp, bytes, keys, size, first_bit, end_bit);
   device_alloc(&temp, bytes);
   cub::DeviceRadixSort::SortKeys(temp, bytes, keys, size, first_bit, end_bit);
-  device_free(keys.Alternate());
+  scratch.release(keys.Alternate());
   device_free(temp);
   input = keys.Current();
 }
@@ -536,18 +553,17 @@ Count* group_offsets(const PackedEdge* edges, Count size, unsigned bits) {
   return offsets;
 }
 
-unsigned sort_upper(PackedEdge*& edges, Count size, unsigned bits) {
+unsigned sort_upper(PackedEdge*& edges, Count size, unsigned bits, EdgeScratch& scratch) {
   const Count groups = N / 32;
   // For short segments, a global stable radix sort costs less than building
   // offsets. Large segments only need the five within-group source bits.
   if (size / groups < 320 || size < 32768) {
     restore_edges<<<blocks(size, 256), 256>>>(edges, size, bits);
-    radix_sort(edges, size, 32, 32 + bits);
+    radix_sort(edges, size, 32, 32 + bits, scratch);
     return 0;
   }
   Count* offsets = group_offsets(edges, size, bits);
-  PackedEdge* output;
-  device_alloc(&output, size * sizeof(PackedEdge));
+  PackedEdge* output = scratch.acquire(size);
   void* temp = nullptr;
   size_t bytes = 0;
   // Let CUB alternate between the two edge buffers. The separate input
@@ -558,7 +574,7 @@ unsigned sort_upper(PackedEdge*& edges, Count size, unsigned bits) {
   cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, keys, size, groups, offsets, offsets + 1, 0, 5);
   device_free(offsets);
   device_free(temp);
-  device_free(keys.Alternate());
+  scratch.release(keys.Alternate());
   edges = keys.Current();
   return bits;
 }
@@ -580,12 +596,12 @@ struct Popc_Custom {
 template <typename keysinputiteratort, typename valuesinputiteratort, typename reductionopt>
 __host__ std::tuple<GlobalIndex*, Mask*, Count> reduce_by_key(keysinputiteratort d_keys_in,
                                                                   valuesinputiteratort d_values_in, Count size,
-                                                                  reductionopt reduction_op) {
-  GlobalIndex* d_keys_out;
-  Mask* d_values_out;
+                                                                  reductionopt reduction_op,
+                                                                  GlobalIndex* d_keys_out = nullptr,
+                                                                  Mask* d_values_out = nullptr) {
   Count* d_num_runs_out;
-  device_alloc(&d_keys_out, size * sizeof(GlobalIndex));
-  device_alloc(&d_values_out, size * sizeof(Mask));
+  if (!d_keys_out) device_alloc(&d_keys_out, size * sizeof(GlobalIndex));
+  if (!d_values_out) device_alloc(&d_values_out, size * sizeof(Mask));
   device_alloc(&d_num_runs_out, sizeof(Count));
   void* d_temp_storage = nullptr;
   size_t temp_storage_bytes = 0;
@@ -926,11 +942,11 @@ struct HubMasks {
 };
 
 constexpr unsigned hub_samples = 1u << 17;
-constexpr unsigned hub_shapes = 5;
+constexpr unsigned hub_shapes = 8;
 
 __host__ __device__ HubRegion hub_region(Vertex n, unsigned shape) {
-  constexpr unsigned bands[] = {8, 12, 16, 24, 32};
-  constexpr unsigned widths[] = {6, 8, 12, 16, 24};
+  constexpr unsigned bands[] = {8, 12, 16, 24, 32, 48, 64, 96};
+  constexpr unsigned widths[] = {6, 8, 12, 16, 24, 32, 48, 64};
   return {n, bands[shape] * 1024, widths[shape] * 1024};
 }
 
@@ -969,6 +985,8 @@ HubMasks choose_hubs(const PackedEdge* edges, Count size, unsigned bits, const C
   TriangleCount saved = 0;
   for (unsigned h = 0; h < hub_shapes; ++h) {
     const HubRegion r = hub_region(N, h);
+    // Reserve larger suffixes for billion-edge inputs.
+    if (r.band > 32768 && size < 1000000000) break;
     // Limit packed storage to four bytes per unique edge.
     const size_t bytes = size_t(2 * r.band) * r.width / 8;
     if (4 * r.band > N || bytes > size_t(size) * 4) break;
@@ -1034,7 +1052,7 @@ __global__ void count_hubs(HubMasks hubs, TriangleCount* partials) {
       }
     }
   }
-  // At most 32 * 32 * 24576 contributions per warp.
+  // At most 32 * 32 * 65536 contributions per warp.
   unsigned subtotal = 0;
   #pragma unroll
   for (unsigned a = 0; a < 2; ++a) {
@@ -1140,7 +1158,8 @@ enum class Ordering { original, slices, vertices };
 struct Traversal {
   Ordering order;
   unsigned words;  // Four or eight for dense strips.
-  Count sparse_capacity = 0;  // Otherwise try sparse strips before compressed masks.
+  bool peel = false;  // Remove degree-one endpoints before ranking.
+  Count sparse_capacity = 0;  // Try sparse strips before compressed masks.
 };
 
 // Use a bounded sample of raw edges. Degree estimates affect scheduling only:
@@ -1185,6 +1204,12 @@ __global__ void choose_order(const Count* histogram, Count bins, Count samples, 
     const double uniform = (bins * width * width + (n % bins) * (2 * width + 1)) / (double(n) * n);
     const double skew = double(pairs) / (endpoints * (endpoints - 1) * uniform);
     const Count local = histogram[bins + 1];
+    // Very skewed, near-tree inputs can have many adjacent entries
+    // but few closed wedges. Do not build a strip table for those hubs.
+    if (size >= 32768 && size <= uint64_t(n) * 2 && skew >= 64) {
+      *result = {Ordering::vertices, 0, true, 0};
+      return;
+    }
     // Prefer narrower strips for highly clustered input. Wider strips
     // amortize closure checks on dense graphs with longer candidate lists.
     if (allow_strips && (skew >= 1.05 || local > samples / 2)) {
@@ -1193,6 +1218,7 @@ __global__ void choose_order(const Count* histogram, Count bins, Count samples, 
       *result = {rank ? Ordering::vertices : Ordering::original, clustered ? 4u : 8u};
       return;
     }
+    result->peel = false;
     result->words = 0;
     // High adjacent bitmap reuse predicts many edges per 128 x 16 tile.
     // Leave more hash slots for the less clustered end of this range.
@@ -1244,18 +1270,73 @@ __global__ void degrees(const PackedEdge* edges, Count size, Count* degree, unsi
   add_degree(degree, static_cast<Vertex>(edge) >> shift);
 }
 
-__global__ void bucket_degree(Count* degree, Vertex* ids, Count n, unsigned shift) {
-  const Count i = thread_index();
-  if (i >= n) return;
-  ids[i] = i;
-  const unsigned bits = 32 - __clz(degree[i]);
-  // Six radix bits suffice. Keep wider bins for whole slices to preserve locality.
-  degree[i] = (shift || bits < 2) ? bits : 2 * bits - 2 + ((degree[i] >> (bits - 2)) & 1);
+// A vertex with fewer than two incident input records cannot be in
+// a triangle. Duplicates may keep extra vertices but cannot delete one.
+struct KeepEdge {
+  const Count* degree;
+  __device__ bool operator()(PackedEdge edge) const {
+    return degree[edge >> 32] > 1 && degree[Vertex(edge)] > 1;
+  }
+};
+
+Count peel_edges(const PackedEdge* input, PackedEdge* output, Count size) {
+  Count *degree, *count;
+  device_alloc(&degree, N * sizeof(Count));
+  cudaMemset(degree, 0, N * sizeof(Count));
+  degrees<<<blocks(size, 256), 256>>>(input, size, degree, 0, 1);
+  device_alloc(&count, sizeof(Count));
+  size_t bytes = 0;
+  void* temp = nullptr;
+  cub::DeviceSelect::If(temp, bytes, input, output, count, size, KeepEdge{degree});
+  device_alloc(&temp, bytes);
+  cub::DeviceSelect::If(temp, bytes, input, output, count, size, KeepEdge{degree});
+  Count result;
+  const auto status = cudaMemcpy(&result, count, sizeof(Count), cudaMemcpyDeviceToHost);
+  device_free(degree);
+  device_free(count);
+  device_free(temp);
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  return result;
 }
 
-__global__ void invert(const Vertex* ids, Vertex* rank, Count n) {
+// Keep wider bins for whole slices to preserve locality. Six radix
+// bits suffice for the degree of any vertex in a supported input.
+template <bool compact>
+__global__ void bucket_degree(const Count* degree, Vertex* ids, Count* keys, Count n, unsigned shift) {
   const Count i = thread_index();
-  if (i < n) rank[ids[i]] = i;
+  if (i >= n) return;
+  if constexpr (!compact) ids[i] = i;
+  const Count d = degree[ids[i]], bits = 32 - __clz(d);
+  keys[i] = (shift || bits < 2) ? bits : 2 * bits - 2 + ((d >> (bits - 2)) & 1);
+}
+
+struct NonzeroDegree {
+  const Count* degree;
+  __device__ bool operator()(Vertex i) const { return degree[i] != 0; }
+};
+
+// Leaf removal can leave the vast majority of vertices isolated.
+// Sort only IDs referenced by an edge. Their ranks still end at N - 1.
+Count active_vertices(const Count* degree, Vertex* ids, Count groups) {
+  Count* count;
+  device_alloc(&count, sizeof(Count));
+  auto input = thrust::make_counting_iterator(0u);
+  size_t bytes = 0;
+  void* temp = nullptr;
+  cub::DeviceSelect::If(temp, bytes, input, ids, count, groups, NonzeroDegree{degree});
+  device_alloc(&temp, bytes);
+  cub::DeviceSelect::If(temp, bytes, input, ids, count, groups, NonzeroDegree{degree});
+  Count result;
+  const auto status = cudaMemcpy(&result, count, sizeof(Count), cudaMemcpyDeviceToHost);
+  device_free(temp);
+  device_free(count);
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  return result;
+}
+
+__global__ void invert(const Vertex* ids, Vertex* rank, Count n, Count offset) {
+  const Count i = thread_index();
+  if (i < n) rank[ids[i]] = i + offset;
 }
 
 // Rank by degree buckets, preserving the order inside each group. A
@@ -1270,14 +1351,21 @@ Vertex* rank_groups(const PackedEdge* input, Count size, unsigned shift, Count s
   device_alloc(&order, groups * sizeof(Vertex));
   cudaMemset(degree, 0, groups * sizeof(Count));
   degrees<<<blocks(size, 256 * stride), 256>>>(input, size, degree, shift, stride);
-  bucket_degree<<<blocks(groups, 256), 256>>>(degree, ids, groups, shift);
+  Count live = groups;
+  if (stride == 1 && !shift && uint64_t(size) * 4 < N) {
+    live = active_vertices(degree, ids, groups);
+    bucket_degree<true><<<blocks(live, 256), 256>>>(degree, ids, sorted, live, shift);
+    std::swap(degree, sorted);
+  } else {
+    bucket_degree<false><<<blocks(groups, 256), 256>>>(degree, ids, degree, groups, shift);
+  }
   void* temp = nullptr;
   size_t bytes = 0;
-  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, groups, 0, 6);
+  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, live, 0, 6);
   device_alloc(&temp, bytes);
-  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, groups, 0, 6);
+  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, live, 0, 6);
   device_free(temp);
-  invert<<<blocks(groups, 256), 256>>>(order, ids, groups);
+  invert<<<blocks(live, 256), 256>>>(order, ids, live, groups - live);
   device_free(order);
   device_free(degree);
   device_free(sorted);
@@ -1657,6 +1745,7 @@ __global__ void finish_bitmap(BitmapStrips strips, StripTile* tiles, Count size,
 // Relabel entire strips and preserve the 7 low bits. One lane claims the
 // shared slot for all edges of a tile within the warp. The tile is zeroed
 // before launch so simultaneous insertions only need atomic OR operations.
+template <bool aggregate>
 __global__ void insert_tiles(const PackedEdge* edges, Count size, const Vertex* rank,
                              SparseStrips strips, Count* counts, Count* failed) {
   const Count p = thread_index();
@@ -1692,9 +1781,13 @@ __global__ void insert_tiles(const PackedEdge* edges, Count size, const Vertex* 
   slot = __shfl_sync(peers, slot, leader);
   if (slot == UINT32_MAX) return;
   const Count pos = tile_pos(i, k);
-  const unsigned same = __match_any_sync(peers, pos);
-  const Mask value = __reduce_or_sync(same, 1u << (i & 31));
-  if (p % 32 == unsigned(__ffs(same) - 1)) atomicOr(strips.data(slot) + pos, value);
+  if constexpr (aggregate) {
+    const unsigned same = __match_any_sync(peers, pos);
+    const Mask value = __reduce_or_sync(same, 1u << (i & 31));
+    if (p % 32 == unsigned(__ffs(same) - 1)) atomicOr(strips.data(slot) + pos, value);
+  } else {
+    atomicOr(strips.data(slot) + pos, 1u << (i & 31));
+  }
 }
 
 // Scatter each occupied slot once. Decrementing the exclusive ends in
@@ -1830,9 +1923,9 @@ bool try_bitmap_strips(const PackedEdge* input, Count nnz, Count capacity, Count
 bool try_sparse_strips(const PackedEdge* input, Count nnz, Count capacity, const Config& config,
                        bool print_info, cudaEvent_t start, cudaEvent_t stop) {
   const Count groups = (N - 1) / 128 + 1;
-  // Cap the occupancy and offset arrays together at two bytes per input edge.
+  // Budget one pair of occupancy and offset words per three input edges.
   const Count stride = (groups + 3) / 4;
-  if (uint64_t(groups) * stride <= nnz / 4)
+  if (uint64_t(groups) * stride <= nnz / 3)
     return try_bitmap_strips(input, nnz, capacity, groups, stride, config, print_info, start, stop);
 
   SparseStrips strips{};
@@ -1846,7 +1939,10 @@ bool try_sparse_strips(const PackedEdge* input, Count nnz, Count capacity, const
   cudaMemset(counts, 0, (groups + 2) * sizeof(Count));
   // Sample one edge per 128 entries to rank 128-vertex strips.
   Vertex* rank = rank_groups(input, nnz, 7, 128);
-  insert_tiles<<<blocks(nnz, 256), 256>>>(input, nnz, rank, strips, counts, counts + groups + 1);
+  // For small tables, direct payload updates cost less than the
+  // second warp match. Combine updates for larger working sets.
+  const auto insert = capacity < (1u << 19) ? insert_tiles<false> : insert_tiles<true>;
+  insert<<<blocks(nnz, 256), 256>>>(input, nnz, rank, strips, counts, counts + groups + 1);
   device_free(rank);
   device_alloc(&ends, (groups + 2) * sizeof(Count));
   // The last two scan values are the tile count and that count plus
@@ -1880,11 +1976,13 @@ bool try_sparse_strips(const PackedEdge* input, Count nnz, Count capacity, const
 
 // Chunk boundaries may cut through a run. UpperWork tests the previous
 // global edge and reads to the true end of the run, so only its head
-// emits work. The two sort buffers together need at most 1 GiB.
+// emits work. The two sort buffers together need at most 4 GiB.
 void count_batches(UpperWork upper, Count nnz, unsigned bits, const Mask* mask_l,
                    const Vertex* rows_l, const Count* set_ptr_l, const uint2* directory,
                    dim3 threads, TriangleCount* partials, BatchStats& stats) {
-  constexpr Count chunk = 1u << 25;
+  // Dense graphs revisit many entries per column. Limit the sorted
+  // working set there. Sparse graphs benefit from grouping more tasks.
+  const Count chunk = nnz / N >= 256 ? 1u << 25 : 1u << 27;
   cudaEvent_t start, stop;
   cudaEventCreate(&start);
   cudaEventCreate(&stop);
@@ -1930,7 +2028,7 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   cudaEventCreate(&stop);
   cudaEventRecord(start);
 
-  auto [ordering, words, capacity] = select_traversal(input, nnz, resident != nullptr);
+  auto [ordering, words, peel, capacity] = select_traversal(input, nnz, resident != nullptr);
   if (capacity && try_sparse_strips(input, nnz, capacity, config, print_info, start, stop)) {
     if (edges) device_free(edges);
     return;
@@ -1940,6 +2038,15 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   const bool batched = !resident && N <= nnz && nnz >= 500000000;
   if (batched) ordering = Ordering::vertices;
   if (resident) device_alloc(&edges, nnz * sizeof(PackedEdge));
+  if (peel && resident) {
+    nnz = peel_edges(input, edges, nnz);
+    if (!nnz) {
+      device_free(edges);
+      measure_count(config, print_info, 0, start, stop, [](dim3, TriangleCount*) {});
+      return;
+    }
+    input = edges;
+  }
   const unsigned bits = 32 - __builtin_clz(N - 1);
   if (words) {
     const bool ranked = ordering == Ordering::vertices;
@@ -1953,6 +2060,20 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   // A bounded, sorted input already supplies U. Build only L in this case.
   const bool ordered = resident && ordering == Ordering::original && bits <= 27 && nnz >= 32768 &&
                        check_edges<true>(resident, nnz);
+  // Reserve the alternate edge buffer, lower keys and masks together.
+  // CUB swaps the two edge buffers. Once U is sorted, the spare buffer
+  // holds both 32-bit row arrays. Keep the allocation bases for cleanup.
+  PackedEdge* const input_storage = edges;
+  PackedEdge* workspace = nullptr;
+  EdgeScratch scratch;
+  GlobalIndex* lower_keys = nullptr;
+  Mask* lower_masks = nullptr;
+  if (batched) {
+    device_alloc(&workspace, size_t(nnz) * (sizeof(PackedEdge) + sizeof(GlobalIndex) + sizeof(Mask)));
+    scratch.alternate = workspace;
+    lower_keys = workspace + nnz;
+    lower_masks = reinterpret_cast<Mask*>(lower_keys + nnz);
+  }
   // Delay compaction to skip five low radix bits. The tiled path
   // needs only the OR reduction, even for repeated and reversed edges.
   // Compact early on the low-memory path to bound subsequent allocations.
@@ -1963,14 +2084,14 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     device_free(offsets);
   } else {
     orient_and_pack(input, edges, nnz, ordering, bits);
-    radix_sort(edges, nnz, defer_unique ? 5 : 0, 2 * bits);
-    if (!defer_unique) nnz = unique(edges, nnz);
+    radix_sort(edges, nnz, defer_unique ? 5 : 0, 2 * bits, scratch);
+    if (!defer_unique) nnz = unique(edges, nnz, scratch);
   }
 
   // Algorithm 3, step 2. idxs_l packs (j, k) for the CSC of L.
   auto [idxs_l, mask_l, compressed_size_l] = reduce_by_key(
       thrust::make_transform_iterator(edges, LowerKey{bits}),
-      thrust::make_transform_iterator(edges, LaneMask{}), nnz, Or_Custom{});
+      thrust::make_transform_iterator(edges, LaneMask{}), nnz, Or_Custom{}, lower_keys, lower_masks);
   // The lower OR reduction tolerates duplicate edges. After a stable
   // source sort, identical edges are consecutive and U can be deduplicated.
   // Use rectangular intersections when at least four entries share each
@@ -1982,12 +2103,12 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     device_free(edges);
     edges = nullptr;
   } else {
-    packed_bits = sort_upper(edges, nnz, bits);
-    if (defer_unique) nnz = unique(edges, nnz);
+    packed_bits = sort_upper(edges, nnz, bits, scratch);
+    if (defer_unique) nnz = unique(edges, nnz, scratch);
   }
   const PackedEdge* upper_edges = ordered ? resident : edges;
-  Vertex* rows_l;
-  device_alloc(&rows_l, compressed_size_l * sizeof(Vertex));
+  Vertex* rows_l = reinterpret_cast<Vertex*>(scratch.alternate);
+  if (!batched) device_alloc(&rows_l, compressed_size_l * sizeof(Vertex));
   Count* set_ptr_l;
   device_alloc(&set_ptr_l, (N / 32 + 1) * sizeof(Count));
   cudaMemset(set_ptr_l, 0, (N / 32 + 1) * sizeof(Count));
@@ -2035,7 +2156,8 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     // Algorithm 3, steps 3–5. idxs_u packs (i, j) for the CSR of U.
     // The fused path emits nonempty tasks directly from sorted runs.
     // Keep the original reduction for the other traversal formats.
-    device_alloc(&nnz_idxs, nnz * sizeof(Vertex));
+    if (batched) nnz_idxs = rows_l + nnz;
+    else device_alloc(&nnz_idxs, nnz * sizeof(Vertex));
     // A batched graph can shrink below N during duplicate removal.
     // UpperWork still addresses row_ends by vertex ID.
     const bool dense = batched || N <= nnz;
@@ -2107,21 +2229,22 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   }, &stats);
 
   if (hubs.mat) device_free(hubs.mat);
+  device_free(set_ptr_l);
+  if (batched) {
+    device_free(row_ends);
+    device_free(input_storage);
+    device_free(workspace);
+    return;
+  }
   if (tiled) {
     device_free(tiles);
     device_free(idxs_l);
   } else {
-    if (batched) {
-      device_free(row_ends);
-      device_free(edges);
-    } else {
-      device_free(work);
-    }
+    device_free(work);
     device_free(nnz_idxs);
   }
   device_free(mask_l);
   device_free(rows_l);
-  device_free(set_ptr_l);
   if (directory) device_free(directory);
 }
 
