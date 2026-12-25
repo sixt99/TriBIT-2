@@ -1124,15 +1124,15 @@ struct WorkColumn {
   }
 };
 
-void group_work(MaskWork*& work, Count size, unsigned bits) {
+void group_work(MaskWork*& work, Count size, unsigned column_bits) {
   MaskWork* result;
   device_alloc(&result, size * sizeof(MaskWork));
   cub::DoubleBuffer<MaskWork> keys(work, result);
   void* temp = nullptr;
   size_t bytes = 0;
-  cub::DeviceRadixSort::SortKeys(temp, bytes, keys, size, WorkColumn{}, 0, bits - 5);
+  cub::DeviceRadixSort::SortKeys(temp, bytes, keys, size, WorkColumn{}, 0, column_bits);
   device_alloc(&temp, bytes);
-  cub::DeviceRadixSort::SortKeys(temp, bytes, keys, size, WorkColumn{}, 0, bits - 5);
+  cub::DeviceRadixSort::SortKeys(temp, bytes, keys, size, WorkColumn{}, 0, column_bits);
   device_free(temp);
   device_free(keys.Alternate());
   work = keys.Current();
@@ -1160,6 +1160,7 @@ struct Traversal {
   unsigned words;  // Four or eight for dense strips.
   bool peel = false;  // Remove degree-one endpoints before ranking.
   Count sparse_capacity = 0;  // Try sparse strips before compressed masks.
+  bool sample_rank = false;
 };
 
 // Use a bounded sample of raw edges. Degree estimates affect scheduling only:
@@ -1189,7 +1190,7 @@ __global__ void sample_endpoints(const PackedEdge* edges, Count size, Count n, C
 // uniform IDs. The two extra counters measure short edges and adjacent
 // edges sharing a bitmap. These thresholds are performance heuristics.
 __global__ void choose_order(const Count* histogram, Count bins, Count samples, Vertex n,
-                             bool allow_strips, Count size, Traversal* result) {
+                             bool resident, bool allow_strips, Count size, Traversal* result) {
   using Sum = cub::BlockReduce<uint64_t, 256>;
   __shared__ typename Sum::TempStorage storage;
   uint64_t pairs = 0;
@@ -1218,12 +1219,19 @@ __global__ void choose_order(const Count* histogram, Count bins, Count samples, 
       *result = {rank ? Ordering::vertices : Ordering::original, clustered ? 4u : 8u};
       return;
     }
+    // Estimate ranks from a subset only on dense, scattered inputs.
+    // More local edges can bias a sample toward a few neighborhoods.
+    result->sample_rank = resident && size >= 8000000 && size >= 32ull * n && local < samples / 8;
     result->peel = false;
     result->words = 0;
     // High adjacent bitmap reuse predicts many edges per 128 x 16 tile.
     // Leave more hash slots for the less clustered end of this range.
     const bool sparse = size >= 32768 && local * 100 >= samples * 78;
-    result->sparse_capacity = sparse ? size / (local * 100 >= samples * 84 ? 28 : 24) : 0;
+    // A dense, highly local input needs fewer hash slots per edge.
+    // Keep headroom on sparser inputs where a failed build is costly.
+    const bool clustered = local * 100 >= samples * 84;
+    const Count per_slot = !clustered ? 24 : (resident && size >= 16ull * n ? 38 : 28);
+    result->sparse_capacity = sparse ? size / per_slot : 0;
     if (skew < 1.05 || (histogram[bins + 1] > samples / 2 && histogram[bins] < samples / 8))
       result->order = Ordering::original;
     else if (n >= 16384 && histogram[bins] * 8 >= samples)
@@ -1248,7 +1256,7 @@ Traversal select_traversal(const PackedEdge* edges, Count size, bool resident) {
   device_alloc(&result, sizeof(Traversal));
   cudaMemset(histogram, 0, (bins + 2) * sizeof(Count));
   sample_endpoints<<<blocks(samples, 256), 256>>>(edges, size, N, bins, samples, histogram);
-  choose_order<<<1, 256>>>(histogram, bins, samples, N, allow_strips, size, result);
+  choose_order<<<1, 256>>>(histogram, bins, samples, N, resident, allow_strips, size, result);
   Traversal traversal;
   const auto status = cudaMemcpy(&traversal, result, sizeof(traversal), cudaMemcpyDeviceToHost);
   if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -1263,7 +1271,10 @@ __device__ void add_degree(Count* degree, Vertex v) {
 }
 
 __global__ void degrees(const PackedEdge* edges, Count size, Count* degree, unsigned shift, Count stride) {
-  const Count i = thread_index() * stride;
+  // Take four consecutive edges per 32 for sampled vertex ranks.
+  // Strip ranking still samples one edge per 128 entries.
+  const Count t = thread_index();
+  const Count i = !shift && stride > 1 ? (t / 4) * (4 * stride) + t % 4 : t * stride;
   if (i >= size) return;
   const PackedEdge edge = edges[i];
   add_degree(degree, (edge >> 32) >> shift);
@@ -1352,14 +1363,19 @@ Count peel_edges(const PackedEdge* input, PackedEdge* output, Count size, Vertex
 }
 
 // Keep wider bins for whole slices to preserve locality. Six radix
-// bits suffice for the degree of any vertex in a supported input.
+// bits suffice for the usual vertex ordering. Use a seventh bit to
+// distinguish four subranges per power of two in sampled ranks.
 template <bool compact>
-__global__ void bucket_degree(const Count* degree, Vertex* ids, Count* keys, Count n, unsigned shift) {
+__global__ void bucket_degree(const Count* degree, Vertex* ids, Count* keys, Count n, unsigned shift,
+                              bool sampled = false) {
   const Count i = thread_index();
   if (i >= n) return;
   if constexpr (!compact) ids[i] = i;
   const Count d = degree[ids[i]], bits = 32 - __clz(d);
-  keys[i] = (shift || bits < 2) ? bits : 2 * bits - 2 + ((d >> (bits - 2)) & 1);
+  if (sampled)
+    keys[i] = bits <= 2 ? d : 4 * (bits - 2) + ((d >> (bits - 3)) & 3);
+  else
+    keys[i] = (shift || bits < 2) ? bits : 2 * bits - 2 + ((d >> (bits - 2)) & 1);
 }
 
 struct NonzeroDegree {
@@ -1403,19 +1419,21 @@ Vertex* rank_groups(const PackedEdge* input, Count size, unsigned shift, Count s
   device_alloc(&order, groups * sizeof(Vertex));
   cudaMemset(degree, 0, groups * sizeof(Count));
   degrees<<<blocks(size, 256 * stride), 256>>>(input, size, degree, shift, stride);
+  const bool sampled = !shift && stride > 1;
+  const unsigned key_bits = sampled ? 7 : 6;
   Count live = groups;
   if (stride == 1 && !shift && uint64_t(size) * 4 < n) {
     live = active_vertices(degree, ids, groups);
     bucket_degree<true><<<blocks(live, 256), 256>>>(degree, ids, sorted, live, shift);
     std::swap(degree, sorted);
   } else {
-    bucket_degree<false><<<blocks(groups, 256), 256>>>(degree, ids, degree, groups, shift);
+    bucket_degree<false><<<blocks(groups, 256), 256>>>(degree, ids, degree, groups, shift, sampled);
   }
   void* temp = nullptr;
   size_t bytes = 0;
-  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, live, 0, 6);
+  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, live, 0, key_bits);
   device_alloc(&temp, bytes);
-  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, live, 0, 6);
+  cub::DeviceRadixSort::SortPairs(temp, bytes, degree, sorted, ids, order, live, 0, key_bits);
   device_free(temp);
   invert<<<blocks(live, 256), 256>>>(order, ids, live, groups - live);
   device_free(order);
@@ -1428,13 +1446,13 @@ Vertex* rank_groups(const PackedEdge* input, Count size, unsigned shift, Count s
 // neighbors in U. Stable sorting preserves input ID order inside each bin.
 // Relabeling whole slices leaves the five within-slice bits unchanged.
 void orient_and_pack(const PackedEdge* input, PackedEdge* edges, Count size, Ordering ordering,
-                     unsigned bits, Vertex n) {
+                     unsigned bits, Vertex n, bool sample_rank = false) {
   if (ordering == Ordering::original) {
     pack_lower<<<blocks(size, 256), 256>>>(input, edges, size, bits, nullptr, 0);
     return;
   }
   const unsigned shift = ordering == Ordering::slices ? 5 : 0;
-  Vertex* ids = rank_groups(input, size, shift, 1, n);
+  Vertex* ids = rank_groups(input, size, shift, !shift && sample_rank ? 8 : 1, n);
   pack_lower<<<blocks(size, 256), 256>>>(input, edges, size, bits, ids, shift);
   device_free(ids);
 }
@@ -2046,7 +2064,7 @@ void count_batches(UpperWork upper, Count nnz, unsigned bits, const Mask* mask_l
     cudaEventRecord(start);
     MaskWork* tasks;
     const Count size = select_work(upper, std::min(nnz - p, chunk), tasks, p);
-    if (size >= 65536) group_work(tasks, size, bits);
+    if (size >= 65536) group_work(tasks, size, bits - 5);
     // Charge task construction and sorting to preprocessing, including
     // the device-to-host size transfer inside select_work.
     cudaEventRecord(stop);
@@ -2084,7 +2102,8 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   cudaEventCreate(&stop);
   cudaEventRecord(start);
 
-  auto [ordering, words, peel, capacity] = select_traversal(input, nnz, resident != nullptr);
+  auto [ordering, words, peel, capacity, sample_rank] =
+      select_traversal(input, nnz, resident != nullptr);
   if (capacity && try_sparse_strips(input, nnz, capacity, resident != nullptr, config,
                                     print_info, start, stop)) {
     if (edges) device_free(edges);
@@ -2143,7 +2162,7 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     order_lower<<<n / 32, sort_threads>>>(input, edges, offsets, bits);
     device_free(offsets);
   } else {
-    orient_and_pack(input, edges, nnz, ordering, bits, n);
+    orient_and_pack(input, edges, nnz, ordering, bits, n, sample_rank);
     radix_sort(edges, nnz, defer_unique ? 5 : 0, 2 * bits, scratch);
     if (!defer_unique) nnz = unique(edges, nnz, scratch);
   }
@@ -2261,7 +2280,12 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     // Long lists with scattered IDs benefit from reusing one lower column
     // across nearby warps. Short or already local lists rarely repay the sort.
     const bool grouped = degree_ranked && resident && compressed_size_u >= 65536;
-    if (grouped) group_work(work, compressed_size_u, bits);
+    // Only locality depends on the sort. For 17- or 18-bit column
+    // IDs, sharing a bucket across two or four columns saves a radix
+    // pass. Each task carries the full j for the exact intersection.
+    const unsigned column_bits = bits - 5;
+    const bool short_key = fused && column_bits >= 17 && column_bits <= 18;
+    if (grouped) group_work(work, compressed_size_u, short_key ? 16 : column_bits);
     // Amortize warp setup on short lists and modest working sets. Keep
     // long, irregular lists independent when the index is large.
     const bool share = grouped && (compressed_size_u >= nnz - nnz / 5 ||

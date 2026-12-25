@@ -48,11 +48,10 @@ def check_file(name, path, expected, error=None):
     print(f"PASS {name}", flush=True)
 
 
-def write_hub_graph(path, leaves):
+def write_hub_graph(path, leaves, n=2**17 + 32):
     # The degree-ranked clique occupies the last IDs, ending 32 vertices
     # past a 256-bit boundary. Disperse its original IDs to exercise the
     # ranked path. Each additional vertex closes exactly one triangle.
-    n = 2**17 + 32
     core = [1 + (i % 512) * 256 + i // 512 for i in range(4097)]
     with path.open("w") as stream:
         stream.write("%%MatrixMarket matrix coordinate pattern general\n")
@@ -213,5 +212,9 @@ if __name__ == "__main__":
         for leaves in (0, 40000):
             expected = write_hub_graph(path, leaves)
             check_file(f"hub bands with {leaves} leaves", path, expected)
+        # Add enough residual tasks to group by column. The last 32 IDs
+        # need a 17th column bit that the grouping key can omit.
+        expected = write_hub_graph(path, 114688, n=2**21 + 32)
+        check_file("wide hub column IDs", path, expected)
     check("invalid dimension", high + 1, [], error="padded")
     check("invalid ID", 4, [(1, 5)], error="invalid vertex")
