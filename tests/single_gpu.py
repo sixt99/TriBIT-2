@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from itertools import combinations
+from math import comb
 from pathlib import Path
 import random
 import re
@@ -30,17 +31,38 @@ def check(name, n, edges, repeats=1, error=None):
                 if i:
                     stream.write("\r\n")
                 stream.write(records)
-        executable = sys.argv[1] if len(sys.argv) > 1 else "./tribit"
-        run = subprocess.run([executable, "-i", str(path)], text=True, capture_output=True, timeout=90)
-        if error:
-            ok = run.returncode != 0 and error in run.stderr
-        else:
-            match = re.search(r"Triangles\s*:\s*(\d+)", run.stdout)
-            ok = (run.returncode == 0 and match and int(match[1]) == triangles(edges)
-                  and "Cuda error at" not in run.stdout)
-        if not ok:
-            raise AssertionError(f"{name}\n{run.stdout}\n{run.stderr}")
-        print(f"PASS {name}", flush=True)
+        check_file(name, path, None if error else triangles(edges), error)
+
+
+def check_file(name, path, expected, error=None):
+    executable = sys.argv[1] if len(sys.argv) > 1 else "./tribit"
+    run = subprocess.run([executable, "-i", str(path)], text=True, capture_output=True, timeout=90)
+    if error:
+        ok = run.returncode != 0 and error in run.stderr
+    else:
+        match = re.search(r"Triangles\s*:\s*(\d+)", run.stdout)
+        ok = (run.returncode == 0 and match and int(match[1]) == expected
+              and "Cuda error at" not in run.stdout)
+    if not ok:
+        raise AssertionError(f"{name}\n{run.stdout}\n{run.stderr}")
+    print(f"PASS {name}", flush=True)
+
+
+def write_hub_graph(path, leaves):
+    # The degree-ranked clique occupies the last IDs, ending 32 vertices
+    # past a 256-bit boundary. Disperse its original IDs to exercise the
+    # ranked path. Each additional vertex closes exactly one triangle.
+    n = 2**17 + 32
+    core = [1 + (i % 512) * 256 + i // 512 for i in range(4097)]
+    with path.open("w") as stream:
+        stream.write("%%MatrixMarket matrix coordinate pattern general\n")
+        stream.write(f"{n} {n} {comb(len(core), 2) + 2 * leaves}\n")
+        for i, u in enumerate(core):
+            stream.writelines(f"{u} {v}\n" for v in core[i + 1:])
+        for i in range(leaves):
+            leaf = 32 + (i % 512) * 256 + i // 512
+            stream.write(f"{leaf} {core[i % 4095]}\n{leaf} {core[-1 - i % 2]}\n")
+    return comb(len(core), 3) + leaves
 
 
 if __name__ == "__main__":
@@ -84,12 +106,14 @@ if __name__ == "__main__":
               for k in [*range(i + 1, 385), *range(8161, 8194)]
               if (i * 3 + k) % 7]
     check("sparse packed strips", 8193, sparse + [(k, i) for i, k in sparse[::13]])
+    check("hashed packed strips", 65536, sparse + [(k, i) for i, k in sparse[::13]])
     # Local runs of eight adjacent neighbors trigger sparse packing but
     # require more tiles than its bounded table. Fallback must count each
     # triangle once despite partially successful insertions.
     overflow = [(i, k) for i in range(1, 4097, 128)
                 for base in range(4097, 8193, 16) for k in range(base, base + 8)]
     check("sparse strip overflow", 16384, overflow + [(4097, 4098)])
+    check("hash probe overflow", 65536, overflow + [(4097, 4098)])
     # More than 32K unique edges, with empty source groups and a partial
     # group. The segmented sort must preserve destination order within a row.
     clique = list(combinations([*range(1, 134), *range(514, 649)], 2))
@@ -159,5 +183,12 @@ if __name__ == "__main__":
     # A late duplicate must also leave offsets for subsequent rows intact.
     bipartite.extend([(2048, 1024), (2046, 2047), (2046, 2048), (2047, 2048)])
     check("late reversed duplicate", 2048, bipartite)
+    # No remaining row tasks in the clique-only case. With leaves, both
+    # kernels must contribute, including across all hub width boundaries.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "hubs.mtx"
+        for leaves in (0, 40000):
+            expected = write_hub_graph(path, leaves)
+            check_file(f"hub bands with {leaves} leaves", path, expected)
     check("invalid dimension", high + 1, [], error="padded")
     check("invalid ID", 4, [(1, 5)], error="invalid vertex")

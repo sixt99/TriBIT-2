@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
 #include <cub/version.cuh>
+#include <cuda/atomic>
 #include <cuda/std/tuple>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
@@ -52,6 +53,15 @@ void device_alloc(T** devPtr, size_t size) {
   cudaMemPool_t pool;
   cudaDeviceGetDefaultMemPool(&pool, 0);
   cudaError_t status = cudaMallocFromPoolAsync(devPtr, size, pool, 0);
+  if (status == cudaErrorMemoryAllocation) {
+    // Under memory pressure, asynchronous frees from an earlier
+    // phase may be pending. Drain this stream and return unused
+    // pool pages before retrying one allocation.
+    cudaGetLastError();
+    status = cudaStreamSynchronize(0);
+    if (status == cudaSuccess) status = cudaMemPoolTrimTo(pool, 0);
+    if (status == cudaSuccess) status = cudaMallocFromPoolAsync(devPtr, size, pool, 0);
+  }
   if (status != cudaSuccess) {
     std::cerr << "cudaMalloc failed: " << cudaGetErrorString(status) << std::endl;
     exit(1);
@@ -125,14 +135,8 @@ __device__ bool direct_column(Vertex j, Count span, Vertex n) {
 }
 
 template <bool degree_ranked>
-__global__ void index_lower(const Mask* mask_l, const GlobalIndex* idxs_l, const Count* set_ptr_l,
-                            uint2* directory, Count size, Vertex n) {
-  const Count idx_l = thread_index();
-  if (idx_l >= size) return;
-  const GlobalIndex key = idxs_l[idx_l];
-  const Vertex j = key >> 32;
-  const Vertex k = static_cast<Vertex>(key);
-  const Count start = set_ptr_l[j], end = set_ptr_l[j + 1];
+__device__ void index_entry(const Mask* mask_l, uint2* directory, Count idx_l, Vertex j,
+                            Vertex k, Count start, Count end, Vertex n) {
   if (degree_ranked && direct_column(j, end - start, n)) {
     reinterpret_cast<Mask*>(directory + start)[k - (j << 5)] = mask_l[idx_l];
     return;
@@ -143,7 +147,7 @@ __global__ void index_lower(const Mask* mask_l, const GlobalIndex* idxs_l, const
   if constexpr (degree_ranked) {
     const unsigned peers = __match_any_sync(__activemask(), b);
     const Mask flags = __reduce_or_sync(peers, 1u << (k & 31));
-    if ((idx_l & 31) == 31u - __clz(peers)) {
+    if ((threadIdx.x & 31) == 31u - __clz(peers)) {
       atomicMax(&directory[b].x, idx_l + 1);
       atomicOr(&directory[b].y, flags);
     }
@@ -151,6 +155,29 @@ __global__ void index_lower(const Mask* mask_l, const GlobalIndex* idxs_l, const
     atomicMax(&directory[b].x, idx_l + 1);
     atomicOr(&directory[b].y, 1u << (k & 31));
   }
+}
+
+template <bool degree_ranked>
+__global__ void index_lower(const Mask* mask_l, const GlobalIndex* idxs_l, const Count* set_ptr_l,
+                            uint2* directory, Count size, Vertex n) {
+  const Count idx_l = thread_index();
+  if (idx_l >= size) return;
+  const GlobalIndex key = idxs_l[idx_l];
+  const Vertex j = key >> 32;
+  const Vertex k = static_cast<Vertex>(key);
+  const Count start = set_ptr_l[j], end = set_ptr_l[j + 1];
+  index_entry<degree_ranked>(mask_l, directory, idx_l, j, k, start, end, n);
+}
+
+// One warp per column can recover j from the offsets. This lets us reuse
+// the 64-bit L keys for the directory on large graphs.
+__global__ void index_columns(const Mask* mask_l, const Vertex* rows_l, const Count* set_ptr_l,
+                              uint2* directory, Vertex n) {
+  const Vertex j = thread_index() / 32;
+  if (j >= n / 32) return;
+  const Count start = set_ptr_l[j], end = set_ptr_l[j + 1];
+  for (Count p = start + threadIdx.x % 32; p < end; p += 32)
+    index_entry<true>(mask_l, directory, p, j, rows_l[p], start, end, n);
 }
 
 __device__ Mask lookup_lower(Vertex k, Count start, Count end, const Vertex* rows_l, const Mask* mask_l) {
@@ -523,13 +550,16 @@ unsigned sort_upper(PackedEdge*& edges, Count size, unsigned bits) {
   device_alloc(&output, size * sizeof(PackedEdge));
   void* temp = nullptr;
   size_t bytes = 0;
-  cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, edges, output, size, groups, offsets, offsets + 1, 0, 5);
+  // Let CUB alternate between the two edge buffers. The separate input
+  // and output overload needs another full buffer on large graphs.
+  cub::DoubleBuffer<PackedEdge> keys(edges, output);
+  cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, keys, size, groups, offsets, offsets + 1, 0, 5);
   device_alloc(&temp, bytes);
-  cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, edges, output, size, groups, offsets, offsets + 1, 0, 5);
+  cub::DeviceSegmentedRadixSort::SortKeys(temp, bytes, keys, size, groups, offsets, offsets + 1, 0, 5);
   device_free(offsets);
   device_free(temp);
-  device_free(edges);
-  edges = output;
+  device_free(keys.Alternate());
+  edges = keys.Current();
   return bits;
 }
 
@@ -765,6 +795,49 @@ __global__ void sum_partials(TriangleCount* tc_partials) {
   if (threadIdx.x == 0) tc_partials[0] = tc;
 }
 
+// Residual degree-ranked work is mostly short, uneven lists. Assign four
+// lanes per task so they can stop independently. Neighboring tasks reuse
+// the same column after group_work. Hoist the column format out of the scan.
+constexpr unsigned residual_width = 8;
+__global__ void count_residual(const MaskWork* work, const Mask* mask_l, const Vertex* rows_l,
+                               const Count* set_ptr_l, const Vertex* nnz_idxs, TriangleCount* tc_partials,
+                               Count size, const uint2* directory, Vertex n) {
+  const unsigned t = threadIdx.x;
+  const Count warp = blockIdx.x * blockDim.y + threadIdx.y;
+  const Count p = warp * residual_width + t % residual_width;
+  const MaskWork task = p < size ? work[p] : MaskWork{};
+  const Vertex j = task.j;
+  const Count start = set_ptr_l[j], end = set_ptr_l[j + 1], span = end - start;
+  const Count first = task.k_begin + t / residual_width;
+  constexpr unsigned step = 32 / residual_width;
+  TriangleCount result = 0;
+  if (start < end) {
+    if (direct_column(j, span, n)) {
+      const auto* masks = reinterpret_cast<const Mask*>(directory + start);
+      #pragma unroll 4
+      for (Count pos = first; pos < task.k_end; pos += step)
+        result += __popc(masks[nnz_idxs[pos] - (j << 5)] & task.slice_u);
+    } else if (span >= (n >> 5) - j) {
+      // Exact 32-bit bitmap for every group through the end of the graph.
+      for (Count pos = first; pos < task.k_end; pos += step) {
+        const Vertex k = nnz_idxs[pos];
+        const uint2 hit = directory[end - 1 - ((n - 1 - k) >> 5)];
+        const Mask bit = 1u << (k & 31);
+        if (hit.y & bit)
+          result += __popc(mask_l[hit.x - __popc(hit.y & (0u - bit))] & task.slice_u);
+      }
+    } else {
+      for (Count pos = first; pos < task.k_end; pos += step) {
+        const Vertex k = nnz_idxs[pos];
+        result += __popc(indexed_lower<true>(k, j, start, end, rows_l, mask_l, directory, n) & task.slice_u);
+      }
+    }
+  }
+  for (int delta = 16; delta; delta /= 2)
+    result += __shfl_down_sync(0xffffffff, result, delta);
+  if (!t && result) atomicAdd(tc_partials + blockIdx.x % partial_count, result);
+}
+
 // Read compressed keys backwards. Mark the last slice of each row with its
 // exclusive neighbor offset. A prefix minimum propagates it to earlier slices.
 struct RowBoundary {
@@ -817,6 +890,214 @@ __global__ void build_work(const Count* nnz_long, const Count* row_ends, bool de
     }
   }
   work[j_iter] = {mask_u[j_iter], j, k_begin, k_end};
+}
+
+// A dense suffix of U for degree-ranked graphs. Rows farther from the
+// highest IDs have fewer neighbors there, so they cover narrower suffixes.
+// Every boundary is a multiple of 32. For i < v < k, hot(i,v) implies
+// hot(i,k) and hot(v,k). This lets the edge (i,v) alone choose which
+// kernel owns the triangle, without splitting any U mask across kernels.
+struct HubRegion {
+  Vertex n;
+  Count band, width;
+
+  __host__ __device__ bool hot(Vertex i, Vertex v) const {
+    const Count distance = n - i;
+    if (distance > 4 * band) return false;
+    const unsigned shift = (distance > band) + (distance > 2 * band);
+    return n - v <= (width >> shift);
+  }
+};
+
+struct HubMasks {
+  HubRegion region{};
+  Mask* mat = nullptr;
+
+  // Consecutive rows within each 256-bit K block. The tail may begin
+  // inside a global 256-vertex group, so all block numbers are relative.
+  __device__ Mask* row(Vertex i, Count block) const {
+    // Block heights are B for the first half, 2B for the next
+    // quarter and 4B for the final quarter. Index from the block end.
+    const Count w = region.width / 256, end = block + 1;
+    const Count bands = end > 3 * w / 4 ? 4 * end - 2 * w :
+                        end > w / 2 ? 2 * end - w / 2 : end;
+    return mat + (bands * region.band - (region.n - i)) * 8;
+  }
+};
+
+constexpr unsigned hub_samples = 1u << 17;
+constexpr unsigned hub_shapes = 5;
+
+__host__ __device__ HubRegion hub_region(Vertex n, unsigned shape) {
+  constexpr unsigned bands[] = {8, 12, 16, 24, 32};
+  constexpr unsigned widths[] = {6, 8, 12, 16, 24};
+  return {n, bands[shape] * 1024, widths[shape] * 1024};
+}
+
+// Sample runs in sorted U. A run head would scan the rest of its row.
+// Shapes are nested, so a prefix sum gives the work saved by each choice.
+__global__ void sample_hubs(const PackedEdge* edges, Count size, unsigned bits, Vertex n,
+                            const Count* row_ends, TriangleCount* costs) {
+  const Count p = uint64_t(thread_index()) * size / hub_samples;
+  const PackedEdge edge = unpack_edge(edges[p], bits);
+  const Vertex i = edge >> 32, v = Vertex(edge);
+  if (!hub_region(n, hub_shapes - 1).hot(i, v)) return;
+  if (p && (unpack_edge(edges[p - 1], bits) >> 5) == (edge >> 5)) return;
+  #pragma unroll
+  for (unsigned h = 0; h < hub_shapes; ++h) {
+    if (hub_region(n, h).hot(i, v)) {
+      atomicAdd(costs + h, TriangleCount(row_ends[i] - p - 1));
+      return;
+    }
+  }
+}
+
+HubMasks choose_hubs(const PackedEdge* edges, Count size, unsigned bits, const Count* row_ends) {
+  HubMasks hubs;
+  if (N < 32768 || size < hub_samples) return hubs;
+  TriangleCount host[hub_shapes], *costs;
+  device_alloc(&costs, sizeof(host));
+  cudaMemset(costs, 0, sizeof(host));
+  sample_hubs<<<hub_samples / 256, 256>>>(edges, size, bits, N, row_ends, costs);
+  const auto status = cudaMemcpy(host, costs, sizeof(host), cudaMemcpyDeviceToHost);
+  device_free(costs);
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+
+  // H100 scheduling heuristic. Dense work grows with band * width^2.
+  // Require a margin for launching the extra kernel and filling U.
+  double best = 150e6;
+  TriangleCount saved = 0;
+  for (unsigned h = 0; h < hub_shapes; ++h) {
+    const HubRegion r = hub_region(N, h);
+    // Limit packed storage to four bytes per unique edge.
+    const size_t bytes = size_t(2 * r.band) * r.width / 8;
+    if (4 * r.band > N || bytes > size_t(size) * 4) break;
+    saved += host[h];
+    const double score = double(saved) * size / hub_samples -
+                         1e5 * (r.band / 1024) * (r.width / 1024) * (r.width / 1024);
+    if (score > best) {
+      best = score;
+      hubs.region = r;
+    }
+  }
+  if (hubs.region.band) {
+    const size_t bytes = size_t(2 * hubs.region.band) * hubs.region.width / 8;
+    device_alloc(&hubs.mat, bytes);
+    cudaMemset(hubs.mat, 0, bytes);
+  }
+  return hubs;
+}
+
+__global__ void fill_hubs(const PackedEdge* edges, Count size, unsigned bits, HubMasks hubs) {
+  const Count p = thread_index();
+  if (p >= size) return;
+  const PackedEdge edge = unpack_edge(edges[p], bits);
+  const Vertex i = edge >> 32, v = Vertex(edge);
+  if (!hubs.region.hot(i, v)) return;
+  const unsigned peers = __match_any_sync(__activemask(), edge >> 5);
+  const Mask mask = __reduce_or_sync(peers, 1u << (v & 31));
+  if (p % 32 == unsigned(__ffs(peers) - 1)) {
+    const Vertex col = v - (hubs.region.n - hubs.region.width);
+    atomicOr(hubs.row(i, col / 256) + (col / 32) % 8, mask);
+  }
+}
+
+// Eight MMA instructions per K block produce one 32 x 32 tile of U * U^T. Reuse A and B
+// across both halves of the output and accumulate over k in registers.
+// U(v,k) enforces k > v. Apply the 32 closing-edge masks only once.
+__global__ void count_hubs(HubMasks hubs, TriangleCount* partials) {
+  const unsigned t = threadIdx.x, row = t / 4, word = t % 4;
+  const HubRegion r = hubs.region;
+  const Vertex v = r.n - r.width + blockIdx.x * 32;
+  const Vertex i = r.n - 4 * r.band + (blockIdx.y * blockDim.y + threadIdx.y) * 32;
+  if (i > v || !r.hot(i, v)) return;
+  const Count first = blockIdx.x / 8;
+  const Mask gate = hubs.row(i + t, first)[blockIdx.x % 8];
+  if (!__any_sync(0xffffffff, gate)) return;
+  unsigned acc[2][4][4] = {};
+  #pragma unroll 1
+  for (Count k = first; k < r.width / 256; ++k) {
+    // Pair adjacent words per lane. Both operands use the same permutation
+    // of K, which preserves the intersection population count.
+    #pragma unroll
+    for (unsigned a = 0; a < 2; ++a) {
+      const auto a0 = reinterpret_cast<const uint2*>(hubs.row(i + 16 * a + row, k))[word];
+      const auto a1 = reinterpret_cast<const uint2*>(hubs.row(i + 16 * a + row + 8, k))[word];
+      #pragma unroll
+      for (unsigned b = 0; b < 4; ++b) {
+        const auto col = reinterpret_cast<const uint2*>(hubs.row(v + 8 * b + row, k))[word];
+        auto& c = acc[a][b];
+        asm("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+            : "r"(a0.x), "r"(a1.x), "r"(a0.y), "r"(a1.y), "r"(col.x), "r"(col.y));
+      }
+    }
+  }
+  // At most 32 * 32 * 24576 contributions per warp.
+  unsigned subtotal = 0;
+  #pragma unroll
+  for (unsigned a = 0; a < 2; ++a) {
+    Mask g0 = __shfl_sync(0xffffffff, gate, row + 16 * a) >> (word * 2);
+    Mask g1 = __shfl_sync(0xffffffff, gate, row + 16 * a + 8) >> (word * 2);
+    #pragma unroll
+    for (unsigned b = 0; b < 4; ++b) {
+      const auto& c = acc[a][b];
+      subtotal += ((g0 & 1) ? c[0] : 0) + ((g0 & 2) ? c[1] : 0) +
+                  ((g1 & 1) ? c[2] : 0) + ((g1 & 2) ? c[3] : 0);
+      g0 >>= 8;
+      g1 >>= 8;
+    }
+  }
+  subtotal = __reduce_add_sync(0xffffffff, subtotal);
+  if (!t && subtotal)
+    atomicAdd(partials + (blockIdx.x + blockIdx.y * gridDim.x) % partial_count, subtotal);
+}
+
+// Sorted, unique upper edges imply runs of at most 32 neighbors. Emit
+// one task per run directly from its first edge. Skip trailing singletons
+// and runs already assigned to count_hubs.
+struct UpperWork {
+  const PackedEdge* edges;
+  const Count* row_ends;
+  const Vertex* nnz_idxs;
+  HubRegion region;
+  unsigned bits;
+
+  __device__ MaskWork operator()(Count p) const {
+    const PackedEdge edge = unpack_edge(edges[p], bits);
+    const Vertex i = edge >> 32, v = Vertex(edge), j = v >> 5;
+    if (region.band && region.hot(i, v)) return {};
+    if (p && (unpack_edge(edges[p - 1], bits) >> 5) == (edge >> 5)) return {};
+    const Count end = row_ends[i];
+    if (p + 1 == end) return {};
+    Mask mask = 1u << (31 - (v & 31));
+    for (Count k = p + 1; k < end && (nnz_idxs[k] >> 5) == j; ++k)
+      mask |= 1u << (31 - (nnz_idxs[k] & 31));
+    return {mask, j, p + 1, end};
+  }
+};
+
+struct NonemptyWork {
+  __device__ bool operator()(const MaskWork& task) const { return task.slice_u != 0; }
+};
+
+Count select_work(UpperWork upper, Count size, MaskWork*& work, Count offset = 0) {
+  Count* count;
+  device_alloc(&count, sizeof(Count));
+  device_alloc(&work, size * sizeof(MaskWork));
+  auto input = thrust::make_transform_iterator(thrust::make_counting_iterator(offset), upper);
+  size_t bytes = 0;
+  void* temp = nullptr;
+  cub::DeviceSelect::If(temp, bytes, input, work, count, size, NonemptyWork{});
+  device_alloc(&temp, bytes);
+  cub::DeviceSelect::If(temp, bytes, input, work, count, size, NonemptyWork{});
+  Count result;
+  const auto status = cudaMemcpy(&result, count, sizeof(Count), cudaMemcpyDeviceToHost);
+  device_free(count);
+  device_free(temp);
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  return result;
 }
 
 struct WorkColumn {
@@ -1149,9 +1430,14 @@ __global__ void count_strips(const Mask* mat, Vertex n, const Mask* qbits, const
   if (!t && result) atomicAdd(tc_partials + blockIdx.x % partial_count, result);
 }
 
+struct BatchStats {
+  unsigned blocks = 0;
+  float preprocessing_ms = 0;
+};
+
 template <class Launch>
 void measure_count(const Config& config, bool print_info, unsigned total_num_blocks,
-                   cudaEvent_t start, cudaEvent_t stop, Launch launch) {
+                   cudaEvent_t start, cudaEvent_t stop, Launch launch, const BatchStats* batches = nullptr) {
   cudaEventRecord(stop);
   cudaEventSynchronize(stop);
   float ms_preprocessing = 0.0f;
@@ -1182,6 +1468,11 @@ void measure_count(const Config& config, bool print_info, unsigned total_num_blo
   cudaDeviceSynchronize();
 
   if (print_info) {
+    if (batches) {
+      total_num_blocks += batches->blocks;
+      ms_preprocessing += batches->preprocessing_ms;
+      ms -= batches->preprocessing_ms;
+    }
     print_summary(config, total_num_blocks, ms_preprocessing, ms, tc);
     print_last_cuda_error(__FILE__, __LINE__, __func__);
   }
@@ -1225,10 +1516,30 @@ constexpr TileKey empty_tile = ~TileKey{0};
 constexpr unsigned max_probes = 96;
 constexpr unsigned tile_words = 16 * 4;
 
-struct SparseStrips {
-  TileKey* keys;
+struct TileStorage {
   Mask* mat;
   Mask* active;
+
+  __device__ Mask* data(Count slot) const {
+    return mat + size_t(slot) * tile_words;
+  }
+
+  void allocate(Count size) {
+    const size_t bytes = size_t(size) * tile_words * sizeof(Mask);
+    device_alloc(&mat, bytes);
+    cudaMemset(mat, 0, bytes);
+    device_alloc(&active, size * sizeof(Mask));
+    cudaMemset(active, 0, size * sizeof(Mask));
+  }
+
+  void release() {
+    device_free(mat);
+    device_free(active);
+  }
+};
+
+struct SparseStrips : TileStorage {
+  TileKey* keys;
   Mask* filter;
   Count capacity;
   Count filter_size;
@@ -1266,10 +1577,6 @@ struct SparseStrips {
     }
     return UINT32_MAX;
   }
-
-  __device__ Mask* data(Count slot) const {
-    return mat + size_t(slot) * tile_words;
-  }
 };
 
 struct alignas(16) StripTile {
@@ -1278,6 +1585,75 @@ struct alignas(16) StripTile {
   Mask active;
 };
 
+__device__ uint2 strip_endpoints(PackedEdge edge, const Vertex* rank) {
+  const Vertex a = edge >> 32, b = Vertex(edge);
+  const Vertex x = rank[a >> 7] * 128 + (a & 127);
+  const Vertex y = rank[b >> 7] * 128 + (b & 127);
+  return {min(x, y), max(x, y)};
+}
+
+// Two bits per 16-vertex source group indicate occupied destination halves.
+__device__ Mask tile_flag(Vertex i, Vertex k) {
+  return 1u << (((i >> 4) & 7) * 2 + ((k >> 3) & 1));
+}
+
+__device__ Count tile_pos(Vertex i, Vertex k) {
+  return (k & 15) * 4 + ((i >> 5) & 3);
+}
+
+// For compact directories, one bit per possible (q,v) replaces the
+// hash table. The exclusive prefix of word populations indexes only
+// occupied payloads, in order by strip and then destination.
+struct BitmapStrips : TileStorage {
+  Count stride;  // Bitmap words per strip, 512 destinations per word.
+  Mask* occupied;
+  Count* offsets;
+
+  __device__ Count find(TileKey key) const {
+    const Count word = Count(key >> 32) * stride + (Vertex(key) >> 5);
+    const Mask bits = occupied[word], flag = 1u << (key & 31);
+    if (!(bits & flag)) return UINT32_MAX;
+    return offsets[word] + __popc(bits & (flag - 1));
+  }
+};
+
+template <bool mark>
+__global__ void bitmap_tiles(const PackedEdge* edges, Count size, const Vertex* rank,
+                             BitmapStrips strips, StripTile* tiles) {
+  const Count p = thread_index();
+  if (p >= size) return;
+  const PackedEdge edge = edges[p];
+  // Pairs in the same 16 x 16 block stay together under strip ranking.
+  // Only the first one needs to set the occupancy bit.
+  constexpr PackedEdge local = (PackedEdge{15} << 32) | 15u;
+  if (mark && p && !((edges[p - 1] ^ edge) & ~local)) return;
+  const auto [i, k] = strip_endpoints(edge, rank);
+  const Count q = i >> 7, v = k >> 4;
+  if constexpr (mark) {
+    const Count word = q * strips.stride + (v >> 5);
+    const unsigned peers = __match_any_sync(__activemask(), word);
+    const Mask bits = __reduce_or_sync(peers, 1u << (v & 31));
+    if (p % 32 == unsigned(__ffs(peers) - 1)) atomicOr(strips.occupied + word, bits);
+    return;
+  }
+  const TileKey key = (TileKey(q) << 32) | v;
+  const unsigned peers = __match_any_sync(__activemask(), key);
+  const Count slot = strips.find(key);
+  const Mask flags = __reduce_or_sync(peers, tile_flag(i, k));
+  // The first update installs the descriptor. Copy final flags after
+  // all warps have completed their OR operations.
+  if (p % 32 == unsigned(__ffs(peers) - 1) && !atomicOr(strips.active + slot, flags))
+    tiles[slot] = {slot, q, v, 0};
+  atomicOr(strips.data(slot) + tile_pos(i, k), 1u << (i & 31));
+}
+
+__global__ void finish_bitmap(BitmapStrips strips, StripTile* tiles, Count size,
+                              Count groups, Count* starts) {
+  const Count p = thread_index();
+  if (p < size) tiles[p].active = strips.active[p];
+  if (p <= groups) starts[p] = strips.offsets[p * strips.stride];
+}
+
 // Relabel entire strips and preserve the 7 low bits. One lane claims the
 // shared slot for all edges of a tile within the warp. The tile is zeroed
 // before launch so simultaneous insertions only need atomic OR operations.
@@ -1285,43 +1661,40 @@ __global__ void insert_tiles(const PackedEdge* edges, Count size, const Vertex* 
                              SparseStrips strips, Count* counts, Count* failed) {
   const Count p = thread_index();
   if (p >= size) return;
-  const PackedEdge edge = edges[p];
-  const Vertex a = edge >> 32, b = Vertex(edge);
-  const Vertex x = rank[a >> 7] * 128 + (a & 127);
-  const Vertex y = rank[b >> 7] * 128 + (b & 127);
-  const Vertex i = min(x, y), k = max(x, y);
+  const auto [i, k] = strip_endpoints(edges[p], rank);
   const Count q = i >> 7;
   const TileKey key = (TileKey(q) << 32) | (k >> 4);
   const unsigned peers = __match_any_sync(__activemask(), key);
   const unsigned leader = __ffs(peers) - 1;
-  // Two bits per 16-vertex source group indicate occupied destination halves.
-  const unsigned part = ((i >> 4) & 7) * 2 + ((k >> 3) & 1);
-  const Mask flags = __reduce_or_sync(peers, 1u << part);
+  const Mask flags = __reduce_or_sync(peers, tile_flag(i, k));
   Count slot = strips.hash(key);
-  for (unsigned attempt = 0; attempt < max_probes; ++attempt) {
-    // Stop long collision chains after another warp invalidates the
-    // table. Every peer must see the same decision before the shuffle.
-    if (attempt == 12) {
-      const Count abort = p % 32 == leader ? atomicAdd(failed, 0u) : 0u;
-      if (__shfl_sync(peers, abort, leader)) return;
+  // Only the leader walks the probe chain. Once a key has been
+  // published it never changes. A relaxed load then suffices for hits,
+  // since payloads are initialized before launch and updated atomically.
+  if (p % 32 == leader) {
+    for (unsigned attempt = 0;; ++attempt) {
+      if (attempt == max_probes || (attempt == 12 && atomicAdd(failed, 0u))) {
+        atomicExch(failed, 1u);
+        slot = UINT32_MAX;
+        break;
+      }
+      cuda::atomic_ref<TileKey, cuda::thread_scope_device> entry(strips.keys[slot]);
+      TileKey old = entry.load(cuda::memory_order_relaxed);
+      if (old == empty_tile && entry.compare_exchange_strong(old, key, cuda::memory_order_relaxed)) {
+        atomicAdd(counts + q, 1u);
+        break;
+      }
+      if (old == key) break;
+      slot = strips.next(slot, attempt);
     }
-    int claimed = 0;
-    if (p % 32 == leader) {
-      const TileKey old = atomicCAS(strips.keys + slot, empty_tile, key);
-      if (old == empty_tile) atomicAdd(counts + q, 1u);
-      claimed = old == key || old == empty_tile;
-      if (claimed) atomicOr(strips.active + slot, flags);
-    }
-    if (__shfl_sync(peers, claimed, leader)) {
-      const Count pos = (k & 15) * 4 + ((i >> 5) & 3);
-      const unsigned same = __match_any_sync(peers, pos);
-      const Mask value = __reduce_or_sync(same, 1u << (i & 31));
-      if (p % 32 == unsigned(__ffs(same) - 1)) atomicOr(strips.data(slot) + pos, value);
-      return;
-    }
-    slot = strips.next(slot, attempt);
+    if (slot != UINT32_MAX) atomicOr(strips.active + slot, flags);
   }
-  if (p % 32 == leader) atomicExch(failed, 1u);
+  slot = __shfl_sync(peers, slot, leader);
+  if (slot == UINT32_MAX) return;
+  const Count pos = tile_pos(i, k);
+  const unsigned same = __match_any_sync(peers, pos);
+  const Mask value = __reduce_or_sync(same, 1u << (i & 31));
+  if (p % 32 == unsigned(__ffs(same) - 1)) atomicOr(strips.data(slot) + pos, value);
 }
 
 // Scatter each occupied slot once. Decrementing the exclusive ends in
@@ -1339,7 +1712,8 @@ __global__ void scatter_tiles(SparseStrips strips, Count* ends, StripTile* tiles
 // For each A(q,v), find B(q,k) and the gate (j,k), j = strip(v).
 // Tile IDs v and k are in units of 16 vertices. Within a diagonal tile
 // the exact gate still enforces v < k, just as in count_strips.
-__global__ void count_sparse_strips(SparseStrips strips, const Count* starts, const StripTile* tiles,
+template <class Strips>
+__global__ void count_sparse_strips(Strips strips, const Count* starts, const StripTile* tiles,
                                     Count size, unsigned split, TriangleCount* tc_partials) {
   const Count p = (blockIdx.x / split) * blockDim.y + threadIdx.y;
   if (p >= size) return;
@@ -1406,20 +1780,66 @@ __global__ void count_sparse_strips(SparseStrips strips, const Count* starts, co
   if (!t && result) atomicAdd(tc_partials + blockIdx.x % partial_count, result);
 }
 
+template <class Strips>
+void launch_strips(Strips strips, const Count* starts, const StripTile* tiles, Count size,
+                   const Config& config, bool print_info, cudaEvent_t start, cudaEvent_t stop) {
+  const unsigned split = size < 65536 ? 4 : 1;
+  const unsigned grid = blocks(size, warps_per_block) * split;
+  measure_count(config, print_info, grid, start, stop, [&](dim3 threads, TriangleCount* partials) {
+    count_sparse_strips<<<grid, threads>>>(strips, starts, tiles, size, split, partials);
+  });
+}
+
+bool try_bitmap_strips(const PackedEdge* input, Count nnz, Count capacity, Count groups, Count stride,
+                       const Config& config, bool print_info, cudaEvent_t start, cudaEvent_t stop) {
+  BitmapStrips strips{};
+  strips.stride = stride;
+  const Count words = groups * stride;
+  device_alloc(&strips.occupied, words * sizeof(Mask));
+  cudaMemset(strips.occupied, 0, words * sizeof(Mask));
+  device_alloc(&strips.offsets, (words + 1) * sizeof(Count));
+  cudaMemset(strips.offsets, 0, sizeof(Count));
+  Vertex* rank = rank_groups(input, nnz, 7, 128);
+  bitmap_tiles<true><<<blocks(nnz, 256), 256>>>(input, nnz, rank, strips, nullptr);
+  inclusive_sum(thrust::make_transform_iterator(strips.occupied, Popc_Custom{}),
+                strips.offsets + 1, words);
+  Count size;
+  const auto status = cudaMemcpy(&size, strips.offsets + words, sizeof(size), cudaMemcpyDeviceToHost);
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  if (size <= capacity) {
+    strips.allocate(size);
+    StripTile* tiles;
+    device_alloc(&tiles, size * sizeof(StripTile));
+    bitmap_tiles<false><<<blocks(nnz, 256), 256>>>(input, nnz, rank, strips, tiles);
+    Count* starts;
+    device_alloc(&starts, (groups + 1) * sizeof(Count));
+    finish_bitmap<<<blocks(std::max(groups + 1, size), 256), 256>>>(strips, tiles, size, groups, starts);
+    launch_strips(strips, starts, tiles, size, config, print_info, start, stop);
+    device_free(starts);
+    device_free(tiles);
+    strips.release();
+  }
+  device_free(rank);
+  device_free(strips.offsets);
+  device_free(strips.occupied);
+  return size <= capacity;
+}
+
 // Capacity is linear in input entries. A failed insertion invalidates the
 // whole table. The caller still owns the original input for exact fallback.
 bool try_sparse_strips(const PackedEdge* input, Count nnz, Count capacity, const Config& config,
                        bool print_info, cudaEvent_t start, cudaEvent_t stop) {
   const Count groups = (N - 1) / 128 + 1;
+  // Cap the occupancy and offset arrays together at two bytes per input edge.
+  const Count stride = (groups + 3) / 4;
+  if (uint64_t(groups) * stride <= nnz / 4)
+    return try_bitmap_strips(input, nnz, capacity, groups, stride, config, print_info, start, stop);
+
   SparseStrips strips{};
   strips.capacity = capacity;
-  const size_t bytes = size_t(capacity) * tile_words * sizeof(Mask);
   device_alloc(&strips.keys, capacity * sizeof(TileKey));
   cudaMemset(strips.keys, 0xff, capacity * sizeof(TileKey));
-  device_alloc(&strips.mat, bytes);
-  cudaMemset(strips.mat, 0, bytes);
-  device_alloc(&strips.active, capacity * sizeof(Mask));
-  cudaMemset(strips.active, 0, capacity * sizeof(Mask));
+  strips.allocate(capacity);
 
   Count *counts, *ends;
   device_alloc(&counts, (groups + 2) * sizeof(Count));
@@ -1448,19 +1868,48 @@ bool try_sparse_strips(const PackedEdge* input, Count nnz, Count capacity, const
     StripTile* tiles;
     device_alloc(&tiles, size * sizeof(StripTile));
     scatter_tiles<<<blocks(capacity, 256), 256>>>(strips, ends, tiles);
-    const unsigned split = size < 65536 ? 4 : 1;
-    const unsigned grid = blocks(size, warps_per_block) * split;
-    measure_count(config, print_info, grid, start, stop, [&](dim3 threads, TriangleCount* partials) {
-      count_sparse_strips<<<grid, threads>>>(strips, ends, tiles, size, split, partials);
-    });
+    launch_strips(strips, ends, tiles, size, config, print_info, start, stop);
     device_free(tiles);
     device_free(strips.filter);
   }
   device_free(ends);
   device_free(strips.keys);
-  device_free(strips.mat);
-  device_free(strips.active);
+  strips.release();
   return complete;
+}
+
+// Chunk boundaries may cut through a run. UpperWork tests the previous
+// global edge and reads to the true end of the run, so only its head
+// emits work. The two sort buffers together need at most 1 GiB.
+void count_batches(UpperWork upper, Count nnz, unsigned bits, const Mask* mask_l,
+                   const Vertex* rows_l, const Count* set_ptr_l, const uint2* directory,
+                   dim3 threads, TriangleCount* partials, BatchStats& stats) {
+  constexpr Count chunk = 1u << 25;
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+  for (Count p = 0; p < nnz; p += chunk) {
+    cudaEventRecord(start);
+    MaskWork* tasks;
+    const Count size = select_work(upper, std::min(nnz - p, chunk), tasks, p);
+    if (size >= 65536) group_work(tasks, size, bits);
+    // Charge task construction and sorting to preprocessing, including
+    // the device-to-host size transfer inside select_work.
+    cudaEventRecord(stop);
+    cudaEventSynchronize(stop);
+    float elapsed = 0;
+    cudaEventElapsedTime(&elapsed, start, stop);
+    stats.preprocessing_ms += elapsed;
+    if (size) {
+      const unsigned grid = blocks(size, warps_per_block * residual_width);
+      stats.blocks += grid;
+      count_residual<<<grid, threads>>>(tasks, mask_l, rows_l, set_ptr_l, upper.nnz_idxs,
+                                        partials, size, directory, N);
+    }
+    device_free(tasks);
+  }
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
 }
 
 void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Config& config,
@@ -1481,11 +1930,15 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   cudaEventCreate(&stop);
   cudaEventRecord(start);
 
-  const auto [ordering, words, capacity] = select_traversal(input, nnz, resident != nullptr);
+  auto [ordering, words, capacity] = select_traversal(input, nnz, resident != nullptr);
   if (capacity && try_sparse_strips(input, nnz, capacity, config, print_info, start, stop)) {
     if (edges) device_free(edges);
     return;
   }
+  // If the full input cannot stay resident, bound the working set of
+  // the row traversal. Sparse strips, when successful, bypass this path.
+  const bool batched = !resident && N <= nnz && nnz >= 500000000;
+  if (batched) ordering = Ordering::vertices;
   if (resident) device_alloc(&edges, nnz * sizeof(PackedEdge));
   const unsigned bits = 32 - __builtin_clz(N - 1);
   if (words) {
@@ -1543,18 +1996,31 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
 
   const bool degree_ranked = ordering == Ordering::vertices;
   uint2* directory = nullptr;
-  if (resident || tiled) {
+  if (resident || tiled || batched) {
     const size_t bytes = compressed_size_l * sizeof(uint2);
-    device_alloc(&directory, bytes);
+    if (batched) {
+      // Unpacking consumed idxs_l on this stream. Reuse its allocation
+      // for the directory, even when the pool has no large spare block.
+      static_assert(sizeof(GlobalIndex) == sizeof(uint2));
+      directory = reinterpret_cast<uint2*>(idxs_l);
+    } else {
+      device_alloc(&directory, bytes);
+    }
     cudaMemset(directory, 0, bytes);
-    const auto build_index = degree_ranked ? index_lower<true> : index_lower<false>;
-    build_index<<<blocks(compressed_size_l, 256), 256>>>(
-        mask_l, idxs_l, set_ptr_l, directory, compressed_size_l, N);
+    if (batched) {
+      index_columns<<<blocks(N, 256), 256>>>(mask_l, rows_l, set_ptr_l, directory, N);
+    } else {
+      const auto build_index = degree_ranked ? index_lower<true> : index_lower<false>;
+      build_index<<<blocks(compressed_size_l, 256), 256>>>(
+          mask_l, idxs_l, set_ptr_l, directory, compressed_size_l, N);
+    }
   }
   Count* tiles = nullptr;
   Count tile_count = 0;
   Vertex* nnz_idxs = nullptr;
   MaskWork* work = nullptr;
+  HubMasks hubs;
+  Count* row_ends = nullptr;
   Count compressed_size_u = 0;
   unsigned total_num_blocks;
   auto kernel = degree_ranked
@@ -1564,37 +2030,52 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     tile_count = select_tiles(TileStart{idxs_l}, compressed_size_l, tiles);
     total_num_blocks = blocks(tile_count, warps_per_block);
   } else {
-    device_free(idxs_l);
+    if (!batched) device_free(idxs_l);
 
     // Algorithm 3, steps 3–5. idxs_u packs (i, j) for the CSR of U.
-    // Singleton rows produce an empty work range, so no separate filtering
-    // pass or temporary key and mask arrays are needed.
+    // The fused path emits nonempty tasks directly from sorted runs.
+    // Keep the original reduction for the other traversal formats.
     device_alloc(&nnz_idxs, nnz * sizeof(Vertex));
-    const bool dense = N <= nnz;
-    Count* row_ends = nullptr;
+    // A batched graph can shrink below N during duplicate removal.
+    // UpperWork still addresses row_ends by vertex ID.
+    const bool dense = batched || N <= nnz;
     if (dense) device_alloc(&row_ends, N * sizeof(Count));
     extract_neighbors<<<blocks(nnz, 256), 256>>>(upper_edges, nnz_idxs, row_ends, nnz, packed_bits);
-    GlobalIndex* idxs_u;
-    Mask* mask_u;
-    std::tie(idxs_u, mask_u, compressed_size_u) = reduce_by_key(
-        thrust::make_transform_iterator(upper_edges, UpperKey{packed_bits}),
-        thrust::make_transform_iterator(upper_edges, LaneMask{packed_bits ? 5u : 0u}), nnz, Or_Custom{});
-    if (!ordered) device_free(edges);
-    Count* nnz_long;
-    device_alloc(&nnz_long, compressed_size_u * sizeof(Count));
-    inclusive_sum(thrust::make_transform_iterator(mask_u, Popc_Custom{}), nnz_long, compressed_size_u);
-    if (!dense) {
-      device_alloc(&row_ends, compressed_size_u * sizeof(Count));
-      scan_row_ends({idxs_u, nnz_long, compressed_size_u}, row_ends);
-    }
 
-    device_alloc(&work, compressed_size_u * sizeof(MaskWork));
-    build_work<<<blocks(compressed_size_u, 256), 256>>>(nnz_long, row_ends, dense, mask_u,
-        idxs_u, work, compressed_size_u, set_ptr_l, rows_l, nnz_idxs);
-    device_free(nnz_long);
-    device_free(row_ends);
-    device_free(idxs_u);
-    device_free(mask_u);
+    const bool fused = batched || (degree_ranked && resident && dense && nnz >= 8000000);
+    if (fused) {
+      hubs = choose_hubs(upper_edges, nnz, packed_bits, row_ends);
+      if (hubs.mat)
+        fill_hubs<<<blocks(nnz, 256), 256>>>(upper_edges, nnz, packed_bits, hubs);
+      if (!batched) {
+        compressed_size_u = select_work({upper_edges, row_ends, nnz_idxs, hubs.region, packed_bits},
+                                        nnz, work);
+        device_free(row_ends);
+        device_free(edges);
+      }
+    } else {
+      GlobalIndex* idxs_u;
+      Mask* mask_u;
+      std::tie(idxs_u, mask_u, compressed_size_u) = reduce_by_key(
+          thrust::make_transform_iterator(upper_edges, UpperKey{packed_bits}),
+          thrust::make_transform_iterator(upper_edges, LaneMask{packed_bits ? 5u : 0u}), nnz, Or_Custom{});
+      if (!ordered) device_free(edges);
+      Count* nnz_long;
+      device_alloc(&nnz_long, compressed_size_u * sizeof(Count));
+      inclusive_sum(thrust::make_transform_iterator(mask_u, Popc_Custom{}), nnz_long, compressed_size_u);
+      if (!dense) {
+        device_alloc(&row_ends, compressed_size_u * sizeof(Count));
+        scan_row_ends({idxs_u, nnz_long, compressed_size_u}, row_ends);
+      }
+
+      device_alloc(&work, compressed_size_u * sizeof(MaskWork));
+      build_work<<<blocks(compressed_size_u, 256), 256>>>(nnz_long, row_ends, dense, mask_u,
+          idxs_u, work, compressed_size_u, set_ptr_l, rows_l, nnz_idxs);
+      device_free(nnz_long);
+      device_free(row_ends);
+      device_free(idxs_u);
+      device_free(mask_u);
+    }
     // Long lists with scattered IDs benefit from reusing one lower column
     // across nearby warps. Short or already local lists rarely repay the sort.
     const bool grouped = degree_ranked && resident && compressed_size_u >= 65536;
@@ -1603,25 +2084,39 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
     // long, irregular lists independent when the index is large.
     const bool share = grouped && (compressed_size_u >= nnz - nnz / 5 ||
                                    (compressed_size_l <= (1u << 24) && compressed_size_l > nnz / 4));
-    const unsigned width = degree_ranked && !share ? 1 : shared_width;
+    const unsigned width = fused ? residual_width : (degree_ranked && !share ? 1 : shared_width);
     total_num_blocks = blocks(compressed_size_u, warps_per_block * width);
-    if (share) kernel = count_masks<true, true, shared_width>;
+    if (fused) kernel = count_residual;
+    else if (share) kernel = count_masks<true, true, shared_width>;
   }
-  measure_count(config, print_info, total_num_blocks, start, stop, [&](dim3 threads, TriangleCount* tc_partials) {
-    if (tiled) {
+  const dim3 hub_grid(hubs.region.width / 32, hubs.region.band / (8 * warps_per_block));
+  const unsigned all_blocks = total_num_blocks + hub_grid.x * hub_grid.y;
+  BatchStats stats;
+  measure_count(config, print_info, all_blocks, start, stop, [&](dim3 threads, TriangleCount* tc_partials) {
+    if (hubs.mat) count_hubs<<<hub_grid, threads>>>(hubs, tc_partials);
+    if (batched) {
+      count_batches({upper_edges, row_ends, nnz_idxs, hubs.region, packed_bits}, nnz, bits,
+                    mask_l, rows_l, set_ptr_l, directory, threads, tc_partials, stats);
+    } else if (tiled) {
       count_tiles<<<total_num_blocks, threads>>>(tiles, tile_count, idxs_l, mask_l, rows_l, set_ptr_l,
                                                  directory, N, tc_partials);
-    } else {
+    } else if (total_num_blocks) {
       kernel<<<total_num_blocks, threads>>>(work, mask_l, rows_l, set_ptr_l, nnz_idxs, tc_partials,
                                            compressed_size_u, directory, N);
     }
-  });
+  }, &stats);
 
+  if (hubs.mat) device_free(hubs.mat);
   if (tiled) {
     device_free(tiles);
     device_free(idxs_l);
   } else {
-    device_free(work);
+    if (batched) {
+      device_free(row_ends);
+      device_free(edges);
+    } else {
+      device_free(work);
+    }
     device_free(nnz_idxs);
   }
   device_free(mask_l);
