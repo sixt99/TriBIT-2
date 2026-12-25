@@ -71,6 +71,18 @@ if __name__ == "__main__":
     check("packed strips, ordered", 529, packed)
     pack_rng.shuffle(packed)
     check("packed strips, shuffled", 529, packed + [(b, a) for a, b in packed[::11]])
+    # High local reuse without enough density to allocate the whole triangle.
+    # Include holes, a partial strip, both B halves and reversed duplicates.
+    sparse = [(i, k) for i in range(1, 257)
+              for k in [*range(i + 1, 385), *range(8161, 8194)]
+              if (i * 3 + k) % 7]
+    check("sparse packed strips", 8193, sparse + [(k, i) for i, k in sparse[::13]])
+    # Local runs of eight adjacent neighbors trigger sparse packing but
+    # require more tiles than its bounded table. Fallback must count each
+    # triangle once despite partially successful insertions.
+    overflow = [(i, k) for i in range(1, 4097, 128)
+                for base in range(4097, 8193, 16) for k in range(base, base + 8)]
+    check("sparse strip overflow", 16384, overflow + [(4097, 4098)])
     # More than 32K unique edges, with empty source groups and a partial
     # group. The segmented sort must preserve destination order within a row.
     clique = list(combinations([*range(1, 134), *range(514, 649)], 2))

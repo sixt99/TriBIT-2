@@ -72,6 +72,14 @@ The single-GPU executable reads a seekable Matrix Market file using up to 16 CPU
 
 The single-GPU code extends [TriBIT Algorithms 1–3](https://arxiv.org/html/2612.11591v1) with adaptive vertex ordering. It samples up to 65,536 input entries on the GPU. For skewed graphs it ranks vertices or whole 32-vertex groups by approximate degree. Other graphs retain the input order. The permutation preserves the undirected triangle count. Duplicate entries may influence the order but are removed before counting.
 
+### Packed lower-triangle strips
+
+When nearby edges share enough bitmap entries, TriBIT can use just the lower triangle `L`. Each warp intersects 16 middle vertices with eight destinations at once. A binary Tensor Core instruction counts common sources across four or eight 32-vertex slices (`m16n8k128` or `m16n8k256`). For each result, the warp checks the closing edge in `L`. Only triples ordered as `i < v < k` contribute.
+
+For sufficiently dense inputs of up to 262,144 vertices, TriBIT can store the entire triangular array of strips. For clustered sparse inputs, it ranks whole 128-vertex strips by sampled degree and inserts 128 × 16 tiles into a hash table sized in proportion to the input entry count. It visits only occupied tiles. A bitmap rules out missing tiles cheaply, and an exact key comparison verifies possible matches. If insertion exceeds the probe limit, TriBIT discards the table and processes the original edges with compressed masks. The reported preprocessing time includes any unsuccessful packing attempt.
+
+### Compressed masks
+
 Preprocessing includes sampling, relabeling, sorting, and index construction. For large inputs that retain their vertex IDs, TriBIT checks whether the resident edges are strictly increasing by source and destination. If IDs fit in 27 bits and every group of 32 sources contains at most 1,024 edges, one CUDA block per group sorts the lower keys in registers and shared memory. The original edges already supply sorted upper rows. An inversion, duplicate, or oversized group selects the general path.
 
 The general path groups lower entries by source group and destination. Bitwise OR combines repeated lanes, so the first radix sort can skip the five lane bits when duplicate removal is deferred. A stable source sort then brings identical edges together for removal. When memory is tight or slice ordering produces dense groups, TriBIT removes duplicates before building the lower masks. For at least one million entries it checks for adjacent duplicates before copying the data for compaction. Each nonempty column writes its end offset once, and a prefix maximum fills gaps left by empty columns.
