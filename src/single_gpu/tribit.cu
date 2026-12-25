@@ -1056,7 +1056,7 @@ __global__ void fill_strips(const PackedEdge* edges, Count size, unsigned bits, 
 }
 
 // Each bit of qbits and vbits denotes eight consecutive destinations.
-// qbits covers an entire strip, vbits covers the 16 middle vertices of
+// qbits covers an entire strip, vbits covers the 32 middle vertices of
 // an A tile. Intersecting them skips B tiles with no possible closure.
 template <unsigned words>
 __global__ void index_strips(const Mask* mat, Vertex n, Mask* qbits, Mask* vbits) {
@@ -1074,21 +1074,18 @@ __global__ void index_strips(const Mask* mat, Vertex n, Mask* qbits, Mask* vbits
   __syncthreads();
   // Transpose so a warp votes over 32 destination groups for one slice.
   joined = bitmap[lane][w];
-  const Mask low = __ballot_sync(0xffffffff, joined & 0xffff);
-  const Mask high = __ballot_sync(0xffffffff, joined >> 16);
+  const Mask occupied = __ballot_sync(0xffffffff, joined);
   if (!lane) {
-    const Count row = (q * words + w) * 2;
-    vbits[row * stride + col] = low;
-    vbits[(row + 1) * stride + col] = high;
-    if (low | high) atomicOr(qbits + q * stride + col, low | high);
+    vbits[(q * words + w) * stride + col] = occupied;
+    if (occupied) atomicOr(qbits + q * stride + col, occupied);
   }
 }
 
 struct NonemptyTile {
   const Mask* qbits;
   __device__ bool operator()(Count tile) const {
-    // Every 16-vertex tile spans two consecutive destination bits.
-    return qbits[tile / 16] & (3u << (2 * (tile % 16)));
+    // Each 32-vertex tile spans four consecutive destination bits.
+    return qbits[tile / 8] & (15u << (4 * (tile % 8)));
   }
 };
 
@@ -1102,18 +1099,17 @@ __global__ void count_strips(const Mask* mat, Vertex n, const Mask* qbits, const
   if (p >= size) return;
   const unsigned t = threadIdx.x, r = t / 4, word = t % 4;
   const Count tile = tiles[p];
-  const Count q = tile / (n / 16);
-  const Vertex v = (tile % (n / 16)) * 16;
+  const Count q = tile / (n / 32);
+  const Vertex v = (tile % (n / 32)) * 32;
   const Mask* strip_q = mat + strip_offset<words>(q, n);
   const Mask* strip_v = mat + strip_offset<words>(v / (32 * words), n);
   const unsigned offset = r * words + word;
   const Mask* a = strip_q + v * words + offset;
-  const Mask a0 = a[0], a1 = a[8 * words];
-  const Mask a2 = words == 8 ? a[4] : 0;
-  const Mask a3 = words == 8 ? a[8 * words + 4] : 0;
-  const Mask bit = 1u << ((v + r) % 32);
-  const Count stride = n / 256, qb = q * stride, vb = (v / 16) * stride;
-  // Even the whole warp contributes at most n * 16 * 256 per tile.
+  // Two 16-row A fragments share each B fragment. Both halves of
+  // the 32-row tile also share one closing-edge word per destination.
+  const Mask bit = 1u << r;
+  const Count stride = n / 256, qb = q * stride, vb = (v / 32) * stride;
+  // Even the whole warp contributes at most n * 32 * 256 <= 2^31 per tile.
   unsigned result = 0;
   for (Count start = v / 256 + blockIdx.x % split; start < stride; start += 32 * split) {
     const Count idx = start + t * split;
@@ -1123,25 +1119,29 @@ __global__ void count_strips(const Mask* mat, Vertex n, const Mask* qbits, const
       for (Mask bits = __shfl_sync(0xffffffff, matches, lane); bits; bits &= bits - 1) {
         const Vertex k = (start + lane * split) * 256 + 8 * (__ffs(bits) - 1);
         const Mask* b = strip_q + k * words + offset;
-        // The edge v -> k is independent of the source slice. Apply its
-        // bit once, after MMA sums the common neighbors across all words.
-        const Mask gate = strip_v[(k + r) * words + (v / 32) % words];
-        const Mask gate0 = __shfl_sync(0xffffffff, gate, word * 8);
-        const Mask gate1 = __shfl_sync(0xffffffff, gate, word * 8 + 4);
-        unsigned c0, c1, c2, c3;
-        if constexpr (words == 4) {
-          asm("mma.sync.aligned.m16n8k128.row.col.s32.b1.b1.s32.and.popc "
-              "{%0, %1, %2, %3}, {%4, %5}, {%6}, {0, 0, 0, 0};"
-              : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
-              : "r"(a0), "r"(a1), "r"(b[0]));
-        } else {
-          asm("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
-              "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {0, 0, 0, 0};"
-              : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
-              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b[0]), "r"(b[4]));
+        // A lane owns columns 2*word and 2*word+1 of both results.
+        const Mask* gate = strip_v + (k + 2 * word) * words + (v / 32) % words;
+        const Mask gate0 = gate[0], gate1 = gate[words];
+        #pragma unroll
+        for (unsigned h = 0; h < 2; ++h) {
+          const Mask row_bit = bit << (h * 16);
+          const Mask* half = a + 16 * h * words;
+          unsigned c0, c1, c2, c3;
+          if constexpr (words == 4) {
+            asm("mma.sync.aligned.m16n8k128.row.col.s32.b1.b1.s32.and.popc "
+                "{%0, %1, %2, %3}, {%4, %5}, {%6}, {0, 0, 0, 0};"
+                : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                : "r"(half[0]), "r"(half[8 * words]), "r"(b[0]));
+          } else {
+            asm("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {0, 0, 0, 0};"
+                : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                : "r"(half[0]), "r"(half[8 * words]), "r"(half[4]), "r"(half[8 * words + 4]),
+                  "r"(b[0]), "r"(b[4]));
+          }
+          result += ((gate0 & row_bit) ? c0 : 0) + ((gate1 & row_bit) ? c1 : 0) +
+                    ((gate0 & (row_bit << 8)) ? c2 : 0) + ((gate1 & (row_bit << 8)) ? c3 : 0);
         }
-        result += ((gate0 & bit) ? c0 : 0) + ((gate1 & bit) ? c1 : 0) +
-                  ((gate0 & (bit << 8)) ? c2 : 0) + ((gate1 & (bit << 8)) ? c3 : 0);
       }
     }
   }
@@ -1199,13 +1199,14 @@ void count_packed(const PackedEdge* input, Count nnz, unsigned bits, const Confi
   const size_t index_bytes = size_t(groups) * (n / 256) * sizeof(Mask);
   device_alloc(&qbits, index_bytes);
   cudaMemset(qbits, 0, index_bytes);
-  device_alloc(&vbits, size_t(n / 16) * (n / 256) * sizeof(Mask));
+  device_alloc(&vbits, size_t(n / 32) * (n / 256) * sizeof(Mask));
   fill_strips<words><<<blocks(nnz, 256), 256>>>(input, nnz, bits, mat, n);
   index_strips<words><<<dim3(n / 256, groups), words * 32>>>(mat, n, qbits, vbits);
   Count* tiles;
-  const Count size = select_tiles(NonemptyTile{qbits}, groups * (n / 16), tiles);
-  // Distribute disjoint 256-vertex ranges across warps for long rows.
-  const unsigned split = std::min(n / 256, words == 8 ? 8u : 4u);
+  const Count total = groups * (n / 32);
+  const Count size = select_tiles(NonemptyTile{qbits}, total, tiles);
+  // Spread long rows across more warps when few tiles supply work.
+  const unsigned split = std::min(n / 256, size < total / 4 ? 16u : 8u);
   const unsigned grid = blocks(size, warps_per_block) * split;
   measure_count(config, print_info, grid, start, stop, [&](dim3 threads, TriangleCount* partials) {
     count_strips<words><<<grid, threads>>>(mat, n, qbits, vbits, tiles, size, split, partials);
@@ -1230,16 +1231,16 @@ struct SparseStrips {
   Mask* active;
   Mask* filter;
   Count capacity;
+  Count filter_size;
 
   // Neighboring destination tiles share one word. Hash only the strip
   // so nearby lookups stay coalesced. Different strips may share bits,
   // so a hit still requires an exact key comparison. One wrap suffices
   // because this path requires N <= nnz and each word spans 512 IDs.
   __device__ Count filter_word(TileKey key) const {
-    const unsigned size = capacity / 4;
-    const unsigned base = __umulhi(unsigned(key >> 32) * 2654435769u, size);
+    const unsigned base = __umulhi(unsigned(key >> 32) * 2654435769u, filter_size);
     const unsigned pos = base + (Vertex(key) >> 5);
-    return pos < size ? pos : pos - size;
+    return pos < filter_size ? pos : pos - filter_size;
   }
 
   __device__ Count hash(TileKey key) const {
@@ -1331,7 +1332,7 @@ __global__ void scatter_tiles(SparseStrips strips, Count* ends, StripTile* tiles
   const TileKey key = strips.keys[slot];
   if (key == empty_tile) return;
   const Vertex q = key >> 32;
-  atomicOr(strips.filter + strips.filter_word(key), 1u <<(key & 31));
+  atomicOr(strips.filter + strips.filter_word(key), 1u << (key & 31));
   tiles[atomicSub(ends + q, 1u) - 1] = {slot, q, Vertex(key), strips.active[slot]};
 }
 
@@ -1346,9 +1347,8 @@ __global__ void count_sparse_strips(SparseStrips strips, const Count* starts, co
   const StripTile tile = tiles[p];
   const Vertex q = tile.q, v = tile.v, j = v / 8;
   const Count sq = starts[q], eq = starts[q + 1], sj = starts[j], ej = starts[j + 1];
-  // Scanning j lets us reject empty gates before probing q. Scan q
-  // instead when that list is much shorter.
-  const bool scan_j = ej - sj <= 4 * (eq - sq);
+  // Scan the shorter list. On a tie, check the gate before probing q.
+  const bool scan_j = ej - sj <= eq - sq;
   const Count begin = (scan_j ? sj : sq) + (blockIdx.x % split) * 32;
   const Count end = scan_j ? ej : eq;
   if (begin >= end) return;
@@ -1388,9 +1388,8 @@ __global__ void count_sparse_strips(SparseStrips strips, const Count* starts, co
       #pragma unroll
       for (unsigned h = 0; h < 2; ++h) {
         if (!(halves & (1u << h))) continue;
-        const Mask closure = gate[h * 32 + 4 * row + (v / 2) % 4];
-        const Mask gate0 = __shfl_sync(0xffffffff, closure, word * 8);
-        const Mask gate1 = __shfl_sync(0xffffffff, closure, word * 8 + 4);
+        const Mask* closure = gate + h * 32 + 8 * word + (v / 2) % 4;
+        const Mask gate0 = closure[0], gate1 = closure[4];
         unsigned c0, c1, c2, c3;
         asm("mma.sync.aligned.m16n8k128.row.col.s32.b1.b1.s32.and.popc "
             "{%0, %1, %2, %3}, {%4, %5}, {%6}, {0, 0, 0, 0};"
@@ -1440,7 +1439,10 @@ bool try_sparse_strips(const PackedEdge* input, Count nnz, Count capacity, const
   const Count size = status[0];
   const bool complete = size == status[1];
   if (complete) {
-    const size_t filter_bytes = (capacity / 4) * sizeof(Mask);
+    // At higher load a false positive leads to more probes. Spend one
+    // word per slot there and one word per four slots for lighter tables.
+    strips.filter_size = size * 2 >= capacity ? capacity : capacity / 4;
+    const size_t filter_bytes = strips.filter_size * sizeof(Mask);
     device_alloc(&strips.filter, filter_bytes);
     cudaMemset(strips.filter, 0, filter_bytes);
     StripTile* tiles;

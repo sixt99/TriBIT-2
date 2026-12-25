@@ -74,9 +74,11 @@ The single-GPU code extends [TriBIT Algorithms 1–3](https://arxiv.org/html/261
 
 ### Packed lower-triangle strips
 
-When nearby edges share enough bitmap entries, TriBIT can use just the lower triangle `L`. Each warp intersects 16 middle vertices with eight destinations at once. A binary Tensor Core instruction counts common sources across four or eight 32-vertex slices (`m16n8k128` or `m16n8k256`). For each result, the warp checks the closing edge in `L`. Only triples ordered as `i < v < k` contribute.
+When nearby edges share enough bitmap entries, TriBIT can use just the lower triangle `L`. Each binary Tensor Core instruction intersects 16 middle vertices with eight destinations across four or eight 32-vertex slices (`m16n8k128` or `m16n8k256`). For each result, the warp checks the closing edge in `L`. Only triples ordered as `i < v < k` contribute.
 
-For sufficiently dense inputs of up to 262,144 vertices, TriBIT can store the entire triangular array of strips. For clustered sparse inputs, it ranks whole 128-vertex strips by sampled degree and inserts 128 × 16 tiles into a hash table sized in proportion to the input entry count. It visits only occupied tiles. A bitmap rules out missing tiles cheaply, and an exact key comparison verifies possible matches. If insertion exceeds the probe limit, TriBIT discards the table and processes the original edges with compressed masks. The reported preprocessing time includes any unsuccessful packing attempt.
+For sufficiently dense inputs of up to 262,144 vertices, TriBIT can store the entire triangular array of strips. Each warp processes a 32 × 8 output tile with two MMA instructions. Both 16-row halves reuse the same B fragment and the same 32-bit closing-edge word for each destination. A single bitmap indexes both halves.
+
+For clustered sparse inputs, TriBIT ranks whole 128-vertex strips by sampled degree and inserts 128 × 16 tiles into a hash table sized in proportion to the input entry count. A warp scans the shorter list of occupied tiles and probes the other strip. A bitmap rules out missing tiles cheaply, and an exact key comparison verifies possible matches. When the table is at least half full, TriBIT allocates four times as many filter bits to reduce unsuccessful probes. If insertion exceeds the probe limit, TriBIT discards the table and processes the original edges with compressed masks. The reported preprocessing time includes any unsuccessful packing attempt.
 
 ### Compressed masks
 

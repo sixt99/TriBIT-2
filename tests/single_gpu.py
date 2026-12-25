@@ -71,6 +71,13 @@ if __name__ == "__main__":
     check("packed strips, ordered", 529, packed)
     pack_rng.shuffle(packed)
     check("packed strips, shuffled", 529, packed + [(b, a) for a, b in packed[::11]])
+    # Only the upper half of a 32-row A tile is occupied. Exercise bit
+    # 31, holes in B, and a final partial group of eight destinations.
+    mid = [v for v in range(273, 289) if v != 283]
+    dst = [k for k in range(769, 1026) if k % 5 != 2]
+    high_half = [(i, k) for i in range(1, 129) for k in mid + dst]
+    high_half += [(v, k) for v in mid for k in dst if (v ^ k) & 1]
+    check("packed upper half", 1025, high_half)
     # High local reuse without enough density to allocate the whole triangle.
     # Include holes, a partial strip, both B halves and reversed duplicates.
     sparse = [(i, k) for i in range(1, 257)
