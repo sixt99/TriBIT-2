@@ -107,6 +107,12 @@ if __name__ == "__main__":
               if (i * 3 + k) % 7]
     check("sparse packed strips", 8193, sparse + [(k, i) for i, k in sparse[::13]])
     check("hashed packed strips", 65536, sparse + [(k, i) for i, k in sparse[::13]])
+    # Each source/destination pair of strips occupies one 128 x 16 tile
+    # with 20 edges. This fits the exact bitmap budget (16 per tile),
+    # but would exceed the earlier conservative hash capacity.
+    budget = [(i, k) for group in range(1, 8193, 128) for i in (group, group + 1)
+              for base in range(8193, 12289, 128) for k in range(base, base + 10)]
+    check("bitmap tile budget", 16384, budget + [(8193, 8194), (8194, 8193)])
     # Local runs of eight adjacent neighbors trigger sparse packing but
     # require more tiles than its bounded table. Fallback must count each
     # triangle once despite partially successful insertions.
@@ -155,6 +161,17 @@ if __name__ == "__main__":
     star = [(1, i) for i in range(2, 65537)]
     check("leaf pruning", 65536, star + [(2, 3), (4, 5), (3, 2), (6, 1)])
     check("star with duplicate", 65536, star + [(65536, 1)])
+    # Surviving endpoints cross word boundaries, including the final bit
+    # of the last word. Shuffling separates repeated occurrences across
+    # warps and mixes first and second endpoint updates to the same word.
+    survivors = [2, 31, 32, 33, 63, 64, 65, 1024, 1025, 65535, 65536]
+    core = list(combinations(survivors, 2))
+    shuffled = star + core + [(b, a) for a, b in core[::3]]
+    random.Random(72).shuffle(shuffled)
+    check("leaf bitmap rank", 65536, shuffled)
+    # A star plus a matching leaves many IDs after compaction and forces
+    # the next degree pass to process a partially filled final word.
+    check("leaf bitmap matching", 65536, star + [(i, i + 1) for i in range(2, 32001, 2)])
     # Enough nonlocal, degree-ranked upper masks to sort work by column.
     grouped = [(v, h) for v in range(8193, 50001) for h in rng.sample(range(1, 4097), 3)]
     grouped += [(a, a + 1) for a in range(1, 4096)]
