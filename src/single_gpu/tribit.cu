@@ -1219,9 +1219,6 @@ __global__ void choose_order(const Count* histogram, Count bins, Count samples, 
       *result = {rank ? Ordering::vertices : Ordering::original, clustered ? 4u : 8u};
       return;
     }
-    // Estimate ranks from a subset only on dense, scattered inputs.
-    // More local edges can bias a sample toward a few neighborhoods.
-    result->sample_rank = resident && size >= 8000000 && size >= 32ull * n && local < samples / 8;
     result->peel = false;
     result->words = 0;
     // High adjacent bitmap reuse predicts many edges per 128 x 16 tile.
@@ -1238,6 +1235,19 @@ __global__ void choose_order(const Count* histogram, Count bins, Count samples, 
       result->order = Ordering::slices;
     else
       result->order = Ordering::vertices;
+
+    // Slice degrees pool 32 IDs. A smaller sample there still covers
+    // many incident edges. Retain all records for highly local runs.
+    const bool slices = result->order == Ordering::slices;
+    if (resident) {
+      result->sample_rank = size >= 8000000 &&
+                            (slices ? size >= 4ull * n && local < samples * 3 / 4
+                                    : size >= 32ull * n && local < samples / 8);
+    } else {
+      // Batched graphs use vertex ranks regardless of the initial order.
+      // Avoid sampling the densest inputs or strongly clustered rows.
+      result->sample_rank = size >= 8ull * n && size < 256ull * n && local < samples / 8;
+    }
   }
 }
 
@@ -1272,7 +1282,7 @@ __device__ void add_degree(Count* degree, Vertex v) {
 
 __global__ void degrees(const PackedEdge* edges, Count size, Count* degree, unsigned shift, Count stride) {
   // Take four consecutive edges per 32 for sampled vertex ranks.
-  // Strip ranking still samples one edge per 128 entries.
+  // Slice and strip ranks use one edge per 16 and 128 respectively.
   const Count t = thread_index();
   const Count i = !shift && stride > 1 ? (t / 4) * (4 * stride) + t % 4 : t * stride;
   if (i >= size) return;
@@ -1452,7 +1462,8 @@ void orient_and_pack(const PackedEdge* input, PackedEdge* edges, Count size, Ord
     return;
   }
   const unsigned shift = ordering == Ordering::slices ? 5 : 0;
-  Vertex* ids = rank_groups(input, size, shift, !shift && sample_rank ? 8 : 1, n);
+  const Count stride = sample_rank ? (shift ? 16 : 8) : 1;
+  Vertex* ids = rank_groups(input, size, shift, stride, n);
   pack_lower<<<blocks(size, 256), 256>>>(input, edges, size, bits, ids, shift);
   device_free(ids);
 }
@@ -2113,6 +2124,7 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Conf
   // the row traversal. Sparse strips, when successful, bypass this path.
   const bool batched = !resident && N <= nnz && nnz >= 500000000;
   if (batched) ordering = Ordering::vertices;
+  else if (!resident) sample_rank = false;
   if (resident) device_alloc(&edges, nnz * sizeof(PackedEdge));
   // Peeling compacts IDs for this run only. The resident input and
   // its padded dimension are shared by warmup and timed runs.
