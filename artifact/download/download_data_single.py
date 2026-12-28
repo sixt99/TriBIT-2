@@ -15,11 +15,13 @@ args = parser.parse_args()
 with open(args.input, 'r') as file:
     names = [line.strip().replace('.mtx', '') for line in file.readlines() if line.strip()]
 
-print(f'{len(names)} graphs detected')
+total = len(names)
+print(f'{total} graphs detected')
 
 os.makedirs(args.output, exist_ok=True)
 
-for name in names:
+for index, name in enumerate(names, start=1):
+    progress = f"[{index}/{total}]"
     # Get search results
     if '/' in name:
         group, name = name.split('/')[-2:]
@@ -29,13 +31,13 @@ for name in names:
 
     # Nothing was found
     if not results:
-        print(f"NOT FOUND: {name}")
+        print(f"{progress} NOT FOUND: {name}")
         continue
 
     exact = [r for r in results if r.name == name]
     # Results were found, but none is an exact match
     if not exact:
-        print(f"NOT FOUND (no exact match): {name}")
+        print(f"{progress} NOT FOUND (no exact match): {name}")
         continue
 
     match = exact[0]
@@ -43,20 +45,20 @@ for name in names:
     # Skip if already existing
     extracted_path = f"{args.output}/{match.name}"
     if os.path.exists(extracted_path):
-        print(f"SKIPPING (already exists): {match.name}")
+        print(f"{progress} SKIPPING (already exists): {match.name}")
         continue
 
     # Build URL and download
     url = f"https://sparse.tamu.edu/MM/{match.group}/{match.name}.tar.gz"
     out_path = f"{args.output}/{match.name}.tar.gz"
-    print(f"Downloading {match.name} from {url}")
+    print(f"{progress} Downloading {match.name} from {url}", flush=True)
     result = subprocess.run(
         ["curl", "-fL", "-o", out_path, url],
         capture_output=True, text=True
     )
 
     if result.returncode != 0:
-        print(f"FAILED: {name} — {result.stderr.strip()}")
+        print(f"{progress} FAILED: {name} — {result.stderr.strip()}")
     else:
         # Extract and remove tar file 
         subprocess.run(["tar", "-xzf", out_path, "-C", f"{args.output}"])
