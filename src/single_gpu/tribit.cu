@@ -1145,7 +1145,7 @@ void print_summary(const Config& config, uint64_t total_num_blocks, float ms_pre
                    TriangleCount tc) {
   const double total_ms = static_cast<double>(ms_preprocessing) + ms;
   const double triangles_per_sec = ms > 0.0f ? tc * 1000.0 / ms : 0.0;
-  const double input_gedges_per_sec = total_ms > 0.0 ? config.input_edges / (total_ms * 1e6) : 0.0;
+  const double input_edges_per_sec = total_ms > 0.0 ? config.input_edges * 1000.0 / total_ms : 0.0;
   printf(
       "============================================================\n"
       "                 Triangle Counting Summary\n"
@@ -1159,10 +1159,10 @@ void print_summary(const Config& config, uint64_t total_num_blocks, float ms_pre
       "Total GPU (ms)     : %.3f\n"
       "Triangles          : %llu\n"
       "Triangles/sec      : %.2f\n"
-      "Input GEdges/sec   : %.3f\n"
+      "Input Edges/sec    : %.2f\n"
       "============================================================\n",
       config.input_file.c_str(), config.input_edges, config.input_vertices, total_num_blocks,
-      ms_preprocessing, ms, total_ms, tc, triangles_per_sec, input_gedges_per_sec);
+      ms_preprocessing, ms, total_ms, tc, triangles_per_sec, input_edges_per_sec);
 }
 
 enum class Ordering { original, slices, vertices };
