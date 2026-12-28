@@ -14,10 +14,12 @@ TRIALS = 5
 FIELDS = ("status", "triangles", "pre_ms", "kernel_ms", "total_ms", "peak_bytes")
 
 
-def build(source, name, directory):
+def build(source, name, directory, revision=None):
     # Keep one warmup, time the same five runs without reloading the graph,
     # then query peak pool usage outside the measured interval.
-    call = "  count_triangles(chunks, nnz, config, resident, true);"
+    call = "  count_triangles(chunks, config, resident, true);"
+    if call not in source:
+        call = "  count_triangles(chunks, nnz, config, resident, true);"
     stop = "  cudaProfilerStop();"
     if source.count(call) != 1 or source.count(stop) != 1:
         raise ValueError(f"{name} has a different benchmark driver")
@@ -29,7 +31,21 @@ def build(source, name, directory):
       cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemHigh, &peak) != cudaSuccess) return 3;
   std::cerr << "peak " << peak << std::endl;""")
     binary = directory / name
-    cu = binary.with_suffix(".cu")
+    # Resolve relative includes against the same revision as the driver.
+    root = directory / f"{name}-source"
+    cu = root / SOURCE
+    cu.parent.mkdir(parents=True)
+    if '#include "../common/' in source:
+        common = Path("src/common")
+        (root / common).mkdir()
+        if revision:
+            files = subprocess.check_output(
+                ["git", "ls-tree", "-r", "--name-only", revision, "--", common], text=True)
+            for path in files.splitlines():
+                (root / path).write_bytes(subprocess.check_output(["git", "show", f"{revision}:{path}"]))
+        else:
+            for path in common.glob("*.cuh"):
+                (root / path).write_bytes(path.read_bytes())
     cu.write_text(source)
     subprocess.run(["make", "-B", "single", f"SINGLE_SOURCE={cu}", f"SINGLE_TARGET={binary}"],
                    check=True)
@@ -74,7 +90,7 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True)
     baseline = subprocess.check_output(["git", "show", f"{args.baseline}:{SOURCE}"], text=True)
-    before = build(baseline, "before", out)
+    before = build(baseline, "before", out, args.baseline)
     after = build(SOURCE.read_text(), "after", out)
     failed = False
     with (out / "comparison.csv").open("x", newline="") as stream:

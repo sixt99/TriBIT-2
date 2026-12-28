@@ -113,6 +113,34 @@ Omit graph names to compare every primary matrix in `artifact/data`. See the [ex
 
 ## 5. Run Multi-GPU TriBIT
 
+After `make multi`, run `src/multi_gpu/target/release/rs <WebGraph basename> <partitions>`.
+Use one MPI rank per node with access to that node's GPUs. Each worker keeps a
+middle partition on its GPU and processes later partition rows in batches.
+For `i < v < k`, the partition of `v` owns the triangle. The diagonal batch
+handles `k` in the same partition. Otherwise the batch containing `k`
+provides both `(i,k)` and the closing edge `(v,k)`.
+
+The two executables share the CUDA implementations in `src/common`. The
+partitioned path preserves global vertex order and uses indexed lower masks
+with `m16n8k128`, or packed `m16n8k256` strips when all batches in a column
+meet the dense memory budget. The GPU retains the column's masks and tile
+list while a separate stream transfers subsequent batches.
+
+`TRIBIT_BATCH_EDGES` sets a soft target for each off-diagonal batch (default
+1,000,000,000 input records). Lower it to reduce memory use. A partition row
+stays intact even when larger than the target. Increase the partition count
+if a single row is too large. Each batch must fit in GPU memory and contain
+at most 2³¹ − 1 records. Use at least as many nonempty middle partitions as
+GPU workers to expose enough parallelism.
+
+Run the scheduler and GPU reference tests on a CUDA node after `make multi`.
+
+```bash
+cargo test --release --manifest-path src/multi_gpu/Cargo.toml -- --include-ignored
+```
+
+For comparison, commit `ee2de5c` contains the original two CUDA kernels.
+
 An example is provided in `tribit_multi_gpu.sh`. Launch it with
 ```
 sbatch --gres=gpu:<n_gpus_per_node> --nodes=<n_nodes> tribit_multi_gpu.sh
