@@ -1140,6 +1140,7 @@ void group_work(MaskWork*& work, Count size, unsigned column_bits) {
 
 void print_summary(const Config& config, uint64_t total_num_blocks, float ms_preprocessing, float ms,
                    TriangleCount tc) {
+  const double triangles_per_sec = ms > 0.0f ? tc * 1000.0 / ms : 0.0;
   printf(
       "============================================================\n"
       "                 Triangle Counting Summary\n"
@@ -1149,8 +1150,9 @@ void print_summary(const Config& config, uint64_t total_num_blocks, float ms_pre
       "Preprocessing (ms) : %.3f\n"
       "Kernel (ms)        : %.3f\n"
       "Triangles          : %llu\n"
+      "Triangles/sec      : %.2f\n"
       "============================================================\n",
-      config.input_file.c_str(), total_num_blocks, ms_preprocessing, ms, tc);
+      config.input_file.c_str(), total_num_blocks, ms_preprocessing, ms, tc, triangles_per_sec);
 }
 
 enum class Ordering { original, slices, vertices };
