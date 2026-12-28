@@ -104,7 +104,12 @@ cd artifact
 
 - Requests 1 H100 GPU (or similar).
 - Runs `run_benchmarks/run_single_gpu.py`, which drives the `tribit` executable over each dataset in `data/`, skipping anything in `run_benchmarks/denylist.txt`, and also records memory consumption (`--get_memory_consumption`).
-- Writes raw results to `results/raw/results_single.csv`.
+- Appends one row per successful run to `results/raw/results_single.csv`.
+  The last three TriBIT columns are `total_gpu_ms` (preprocessing plus kernel),
+  `triangles_per_sec` (kernel only), and `input_edges_per_sec` (non-loop input
+  records divided by total GPU time in seconds). The runner copies these
+  values from the executable's summary. When appending to an older 10-column
+  TriBIT CSV, it leaves these fields blank for existing rows.
 - Automatically generates `results/plot_single_gpu.png` via `analysis/analyse_single.py`.
 
 ### Multi-GPU Benchmark

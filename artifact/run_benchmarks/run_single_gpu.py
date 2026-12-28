@@ -1,6 +1,8 @@
 import pandas as pd
 import subprocess
 import argparse
+import csv
+import shutil
 import tempfile
 import sqlite3
 import os
@@ -148,6 +150,37 @@ def get_max_memory_consumption_pool(full_path, report_id, make_execution_args):
 # Per-executable output parsers
 # ---------------------------------------------------------------------------
 
+TRIBIT_LEGACY_HEADER = ("exe,graph,nrows,ncols,nnz,n_blocks,preprocessing_time,kernel_time,"
+                        "triangles,max_memory_consumption")
+TRIBIT_METRICS = {
+    "total_gpu_ms": r"Total GPU \(ms\)\s*:\s*([\d.]+)",
+    "triangles_per_sec": r"Triangles/sec\s*:\s*([\d.]+)",
+    "input_edges_per_sec": r"Input Edges/sec\s*:\s*([\d.]+)",
+}
+
+
+def upgrade_tribit_csv(path, header):
+    """Keep earlier measurements without estimating rates from rounded times."""
+    if not os.path.isfile(path):
+        return
+    with open(path, newline="") as src:
+        rows = csv.reader(src)
+        old = TRIBIT_LEGACY_HEADER.split(",")
+        if next(rows, None) != old:
+            return
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or ".") as staging:
+            updated = os.path.join(staging, "results.csv")
+            with open(updated, "w", newline="") as tmp:
+                writer = csv.writer(tmp, lineterminator="\n")
+                writer.writerow(header.split(","))
+                for row in rows:
+                    if len(row) != len(old):
+                        raise ValueError(f"Unexpected row width in {path} at line {rows.line_num}")
+                    writer.writerow(row + [""] * len(TRIBIT_METRICS))
+            shutil.copymode(path, updated)
+            os.replace(updated, path)
+
+
 def output_parser_tribit(output: str, full_path: str, exe_path: str) -> str:
     fields = {
         "n_blocks": r"Blocks of threads\s*:\s*(\d+)",
@@ -155,13 +188,17 @@ def output_parser_tribit(output: str, full_path: str, exe_path: str) -> str:
         "kernel_time": r"Kernel \(ms\)\s*:\s*([\d.]+)",
         "triangles": r"Triangles\s*:\s*(\d+)",
     }
-    values = {}
+    values = []
     for key, pattern in fields.items():
         match = re.search(pattern, output)
         if not match:
             raise ValueError(f"Could not find '{key}' in output:\n{output}")
-        values[key] = match.group(1)
-    return ",".join(values[k] for k in ("n_blocks", "preprocessing_time", "kernel_time", "triangles"))
+        values.append(match.group(1))
+    # Older TriBIT binaries do not print throughput. Keep their rows usable.
+    for pattern in TRIBIT_METRICS.values():
+        match = re.search(pattern, output)
+        values.append(match.group(1) if match else "")
+    return ",".join(values)
 
 
 def output_parser_tot(output: str, full_path: str, exe_path: str) -> str:
@@ -219,8 +256,7 @@ elif exe == "tc":
     output_parser = output_parser_tc
 
 elif "tribit" in exe:
-    header = ("exe,graph,nrows,ncols,nnz,n_blocks,preprocessing_time,kernel_time,"
-              "triangles,max_memory_consumption")
+    header = TRIBIT_LEGACY_HEADER + "," + ",".join(TRIBIT_METRICS)
     make_execution_args = lambda full_path: [args.exe_path, "-i", full_path]
     memory_function = get_max_memory_consumption_pool
     output_parser = output_parser_tribit
@@ -240,10 +276,16 @@ if out_dir:
 
 iterate = True
 counter = 0
-with open(args.out_path, 'a+') as file:
+if not args.dry_run and output_parser is output_parser_tribit:
+    upgrade_tribit_csv(args.out_path, header)
+memory_column = header.split(",").index("max_memory_consumption")
+with open(os.devnull if args.dry_run else args.out_path, 'a+', newline="") as file:
+    writer = csv.writer(file, lineterminator="\n")
     file.seek(0)
     first_line = file.readline().strip()
-    if first_line != header:
+    if first_line and first_line != header:
+        raise ValueError(f"Incompatible CSV header in {args.out_path}")
+    if not first_line:
         file.write(header + "\n")
         file.flush()
 
@@ -301,10 +343,9 @@ with open(args.out_path, 'a+') as file:
                         print(counter, name, flush=True)
                         counter += 1
                         # Write results (only when there is no exception)
-                        file.write(
-                            f"{exe},{full_path.split('/')[-1]},{nrows},{ncols},"
-                            f"{nnz},{result},{max_memory}\n"
-                        )
+                        row = [exe, name, nrows, ncols, nnz, *result.split(",")]
+                        row.insert(memory_column, max_memory)
+                        writer.writerow(row)
                         file.flush()
 
                 except Exception as e:
