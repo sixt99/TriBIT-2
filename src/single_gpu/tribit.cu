@@ -301,6 +301,7 @@ Count read_mtx(const std::string& path, std::vector<EdgeChunk>& chunks) {
 
 struct Config {
   std::string input_file;
+  Count input_edges = 0;  // Non-loop records before peeling or deduplication.
 };
 
 std::string get_usage(const char* program_name) {
@@ -1140,7 +1141,9 @@ void group_work(MaskWork*& work, Count size, unsigned column_bits) {
 
 void print_summary(const Config& config, uint64_t total_num_blocks, float ms_preprocessing, float ms,
                    TriangleCount tc) {
+  const double total_ms = static_cast<double>(ms_preprocessing) + ms;
   const double triangles_per_sec = ms > 0.0f ? tc * 1000.0 / ms : 0.0;
+  const double input_gedges_per_sec = total_ms > 0.0 ? config.input_edges / (total_ms * 1e6) : 0.0;
   printf(
       "============================================================\n"
       "                 Triangle Counting Summary\n"
@@ -1149,10 +1152,13 @@ void print_summary(const Config& config, uint64_t total_num_blocks, float ms_pre
       "Blocks of threads  : %" PRIu64 "\n"
       "Preprocessing (ms) : %.3f\n"
       "Kernel (ms)        : %.3f\n"
+      "Total GPU (ms)     : %.3f\n"
       "Triangles          : %llu\n"
       "Triangles/sec      : %.2f\n"
+      "Input GEdges/sec   : %.3f\n"
       "============================================================\n",
-      config.input_file.c_str(), total_num_blocks, ms_preprocessing, ms, tc, triangles_per_sec);
+      config.input_file.c_str(), total_num_blocks, ms_preprocessing, ms, total_ms, tc,
+      triangles_per_sec, input_gedges_per_sec);
 }
 
 enum class Ordering { original, slices, vertices };
@@ -2097,8 +2103,9 @@ void count_batches(UpperWork upper, Count nnz, unsigned bits, const Mask* mask_l
   cudaEventDestroy(stop);
 }
 
-void count_triangles(const std::vector<EdgeChunk>& chunks, Count nnz, const Config& config,
+void count_triangles(const std::vector<EdgeChunk>& chunks, const Config& config,
                      const PackedEdge* resident, bool print_info) {
+  Count nnz = config.input_edges;
   if (nnz == 0) {
     if (print_info) print_summary(config, 0, 0, 0, 0);
     return;
@@ -2364,9 +2371,8 @@ int main(int argc, char* argv[]) {
   // Overlap CUDA context creation with file I/O.
   auto context = std::async(std::launch::async, [] { return cudaFree(nullptr); });
   std::vector<EdgeChunk> chunks;
-  Count nnz;
   try {
-    nnz = read_mtx(config.input_file, chunks);
+    config.input_edges = read_mtx(config.input_file, chunks);
   } catch (const std::exception& error) {
     std::cerr << "Input error: " << error.what() << '\n';
     return EXIT_FAILURE;
@@ -2380,6 +2386,7 @@ int main(int argc, char* argv[]) {
 
   // Budget for full-size work arrays and CUB scratch before retaining an
   // extra input copy and the lookup directory. Otherwise pack in place.
+  const Count nnz = config.input_edges;
   PackedEdge* resident = nullptr;
   size_t free_bytes, total_bytes;
   constexpr size_t bytes_per_edge = 80;
@@ -2390,11 +2397,11 @@ int main(int argc, char* argv[]) {
   }
 
   // Warmup
-  count_triangles(chunks, nnz, config, resident, false);
+  count_triangles(chunks, config, resident, false);
 
   // Benchmark
   cudaProfilerStart();
-  count_triangles(chunks, nnz, config, resident, true);
+  count_triangles(chunks, config, resident, true);
   cudaProfilerStop();
   if (resident) device_free(resident);
 
