@@ -2,10 +2,17 @@
 
 #include "cuda.cuh"
 
+// For logical U[row,col] with row < col, store column then row in
+// descending ID order. The physical triangle is J U J, where J reverses
+// the padded ID range. Its lower-layout product is J (U U^T) J.
+__device__ uint2 upper_coordinates(Vertex row, Vertex col, Vertex last) {
+  return {last - col, last - row};
+}
+
 // Pack [column group | row | lane] into 2*bits. The lower reduction
 // combines lanes with OR, so their order and multiplicity do not matter.
 __global__ void pack_lower(const PackedEdge* input, PackedEdge* edges, Count size, unsigned bits,
-                           const Vertex* rank, unsigned shift) {
+                           const Vertex* rank, unsigned shift, Vertex upper_last = 0) {
   const Count idx = thread_index();
   if (idx >= size) return;
   const PackedEdge edge = input[idx];
@@ -16,6 +23,11 @@ __global__ void pack_lower(const PackedEdge* input, PackedEdge* edges, Count siz
     const Vertex y = (rank[r >> shift] << shift) | (r & mask);
     c = min(x, y);
     r = max(x, y);
+  }
+  if (upper_last) {
+    const auto coord = upper_coordinates(c, r, upper_last);
+    c = coord.x;
+    r = coord.y;
   }
   edges[idx] = (PackedEdge{c & ~31u} << bits) | (PackedEdge{r} << 5) | (c & 31);
 }

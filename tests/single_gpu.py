@@ -72,6 +72,14 @@ if __name__ == "__main__":
     check("empty gate", 100, shared)
     check("partial gate", 100, shared + [(65, 100), (100, 65)])
     check("both gate halves", 100, shared + [(65, 100), (81, 100)])
+    # In U the common neighbors are later than the two gated rows.
+    upper = [(v, k) for v in (1, 17, 18, 33) for k in (64, 65, 129)]
+    check("upper partial gate", 129, upper + [(1, 17), (17, 1), (1, 33)])
+    # Column-sorted input exercises the reversed block offsets. Vary the
+    # last group length and leave a hole in the middle.
+    band = [(k - gap, k) for k in range(3, 32766) if not 8193 <= k <= 8224
+            for gap in (1, 2)]
+    check("upper sorted groups", 32765, band + [(32765, 32764)])
     check("singleton", 2, [(1, 2)])
     check("empty column groups", 130, [(1, 2), (1, 66), (1, 129), (2, 66)])
     check("dense", 133, list(combinations(range(1, 134), 2)))

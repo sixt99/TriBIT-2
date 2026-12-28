@@ -23,11 +23,13 @@ __device__ Count strip_offset(Count q, Vertex n) {
 }
 
 template <unsigned words>
-__global__ void fill_strips(const PackedEdge* edges, Count size, unsigned bits, Mask* mat, Vertex n) {
+__global__ void fill_strips(const PackedEdge* edges, Count size, unsigned bits, Mask* mat, Vertex n, Vertex upper_last) {
   const Count p = thread_index();
   if (p >= size) return;
   const PackedEdge edge = unpack_edge(edges[p], bits);
-  const Vertex i = edge >> 32, k = Vertex(edge);
+  // Ranked edges have already been oriented by the packer.
+  const auto [i, k] = upper_last ? upper_coordinates(edge >> 32, Vertex(edge), upper_last)
+                                 : uint2{Vertex(edge >> 32), Vertex(edge)};
   const Count q = i / (32 * words);
   const Count pos = strip_offset<words>(q, n) + k * words + (i / 32) % words;
   // Unlike sorted L, these masks use the low bit for the first vertex.
@@ -146,7 +148,7 @@ struct DenseStrips {
   Count size = 0;
   unsigned split = 0;
 
-  DenseStrips(const PackedEdge* input, Count nnz, unsigned bits, Vertex vertices)
+  DenseStrips(const PackedEdge* input, Count nnz, unsigned bits, Vertex vertices, Vertex upper_last = 0)
       : n((vertices + 255) / 256 * 256) {
     const Count groups = n / (32 * words);
     const size_t length = size_t(groups) * (groups + 1) / 2 * 32 * words * words;
@@ -156,7 +158,7 @@ struct DenseStrips {
     device_alloc(&qbits, index_bytes);
     cudaMemset(qbits, 0, index_bytes);
     device_alloc(&vbits, size_t(n / 32) * (n / 256) * sizeof(Mask));
-    fill_strips<words><<<blocks(nnz, 256), 256>>>(input, nnz, bits, mat, n);
+    fill_strips<words><<<blocks(nnz, 256), 256>>>(input, nnz, bits, mat, n, upper_last);
     index_strips<words><<<dim3(n / 256, groups), words * 32>>>(mat, n, qbits, vbits);
   }
 

@@ -2,6 +2,19 @@
 
 This repository contains instructions to deploy and run TriBIT, an efficient triangle-counting algorithm that leverages binary TCUs, on both single-GPU and multi-GPU setups. For SC26 reproducibility, please see `artifact/README.md`.
 
+### Single-GPU UUT branch
+
+This branch uses $(UU^T) \odot U$ for all single-GPU layouts. For each
+triangle $i < v < k$ in the selected vertex order, rows $i$ and $v$ share
+the higher neighbor $k$. The edge $U[i,v]$ gates the result.
+
+After ranking, the packers store both axes in descending order. With
+reversal matrix $J$, the stored matrix is $M = J U J$. The shared
+Tensor Core kernels compute $(MM^T) \odot M = J ((UU^T) \odot U) J$.
+This keeps the same triangle sum and reuses the indexed tiles and
+128- and 256-bit strips from `single-gpu-llt`. Multi-GPU execution
+retains its original orientation.
+
 ## 1. Prerequisites
 
 - For single-GPU experiments, an H100 GPU or similar.

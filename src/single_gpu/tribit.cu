@@ -239,28 +239,29 @@ struct Popc_Custom {
   }
 };
 
-__global__ void group_ends(const PackedEdge* edges, Count size, unsigned bits, Count* ends) {
+__global__ void group_ends(const PackedEdge* edges, Count size, Count* ends) {
   const Count i = thread_index();
   if (i >= size) return;
-  const Vertex group = edges[i] >> (bits + 5);
-  if (i + 1 == size || edges[i + 1] >> (bits + 5) != group) ends[group] = i + 1;
+  const Vertex group = Vertex(edges[i]) >> 5;
+  if (i + 1 == size || Vertex(edges[i + 1]) >> 5 != group) ends[group] = i + 1;
 }
 
 constexpr unsigned sort_threads = 128;
 constexpr unsigned keys_per_thread = 8;
 constexpr Count group_capacity = sort_threads * keys_per_thread;
 
-// The block sort needs strictly increasing (source, destination) edges and
+// The block sort needs nondecreasing logical U column groups and
 // bounded groups. A sorted group overflows if two entries group_capacity
-// apart share the high 27 source bits.
+// apart share the high 27 column bits. Duplicate lanes merge by OR.
 __global__ void detect_violation(const PackedEdge* edges, Count size, Count* flag) {
   for (Count base = blockIdx.x * blockDim.x; base < size - 1; base += gridDim.x * blockDim.x) {
     const Count i = base + threadIdx.x;
     bool bad = false;
     if (i + 1 < size) {
-      bad = edges[i] >= edges[i + 1];
+      const Vertex group = Vertex(edges[i]) >> 5;
+      bad = group > (Vertex(edges[i + 1]) >> 5);
       if (i + group_capacity < size)
-        bad |= (edges[i] >> 37) == (edges[i + group_capacity] >> 37);
+        bad |= group == (Vertex(edges[i + group_capacity]) >> 5);
     }
     if (__syncthreads_or(bad)) {
       if (threadIdx.x == 0) atomicExch(flag, 1u);
@@ -283,13 +284,16 @@ bool can_sort_by_slice(const PackedEdge* edges, Count size) {
 
 // A block owns one column group. Omit those shared high bits so each
 // sortable key fits in a single register. Restore them on writeback.
-__global__ void order_lower(const PackedEdge* edges, PackedEdge* packed, const Count* offsets, unsigned bits) {
+__global__ void order_upper(const PackedEdge* edges, PackedEdge* packed, const Count* offsets, unsigned bits) {
   using Sort = cub::BlockRadixSort<unsigned, sort_threads, keys_per_thread>;
   __shared__ typename Sort::TempStorage storage;
   const Count col = blockIdx.x;
   const Count first = offsets[col], size = offsets[col + 1] - first;
   if (!size) return;
 
+  // Mirror the sorted group ranges as well as both vertex IDs.
+  const Count output = offsets[gridDim.x] - offsets[col + 1];
+  const Vertex last = gridDim.x * 32 - 1;
   // Padding can tie a real maximum key. It must match all its bits even
   // outside the radix range so either one produces the same packed edge.
   const unsigned pad = (PackedEdge{1} << (bits + 5)) - 1;
@@ -298,22 +302,23 @@ __global__ void order_lower(const PackedEdge* edges, PackedEdge* packed, const C
   for (unsigned j = 0; j < keys_per_thread; ++j) {
     const unsigned i = threadIdx.x + sort_threads * j;
     const PackedEdge edge = i < size ? edges[first + i] : 0;
-    keys[j] = i < size ? (static_cast<Vertex>(edge) << 5) | ((edge >> 32) & 31) : pad;
+    const auto [c, r] = upper_coordinates(edge >> 32, Vertex(edge), last);
+    keys[j] = i < size ? (r << 5) | (c & 31) : pad;
   }
   Sort(storage).SortBlockedToStriped(keys, 0, bits + 5);
   #pragma unroll
   for (unsigned j = 0; j < keys_per_thread; ++j) {
     const unsigned i = threadIdx.x + sort_threads * j;
-    if (i < size) packed[first + i] = (PackedEdge{col} << (bits + 5)) | keys[j];
+    if (i < size) packed[output + i] = (PackedEdge{gridDim.x - 1 - col} << (bits + 5)) | keys[j];
   }
 }
 
-Count* group_offsets(const PackedEdge* edges, Count size, unsigned bits, Vertex n) {
+Count* group_offsets(const PackedEdge* edges, Count size, Vertex n) {
   const Count groups = n / 32;
   Count* offsets;
   device_alloc(&offsets, (groups + 1) * sizeof(Count));
   cudaMemset(offsets, 0, (groups + 1) * sizeof(Count));
-  group_ends<<<blocks(size, 256), 256>>>(edges, size, bits, offsets + 1);
+  group_ends<<<blocks(size, 256), 256>>>(edges, size, offsets + 1);
   fill_empty_groups(offsets + 1, groups);
   return offsets;
 }
@@ -475,7 +480,7 @@ __global__ void mark_endpoints(const PackedEdge* edges, Count size, Mask* seen, 
 }
 
 // A triangle requires two incident records per endpoint. Duplicates
-// can only keep extra vertices. OR combines duplicates when building L.
+// can only keep extra vertices. OR combines duplicates when building U.
 struct KeepEdge {
   const Mask* alive;
 
@@ -613,19 +618,19 @@ Vertex* rank_groups(const PackedEdge* input, Count size, unsigned shift, Count s
   return ids;
 }
 
-// Assign high IDs to hubs so their masks are close together in L.
+// Assign high IDs to hubs so their masks are close together in U.
 // Stable sorting preserves input ID order inside each bin.
 // Relabeling whole slices leaves the five within-slice bits unchanged.
 void orient_and_pack(const PackedEdge* input, PackedEdge* edges, Count size, Ordering ordering,
                      unsigned bits, Vertex n, bool sample_rank = false) {
   if (ordering == Ordering::original) {
-    pack_lower<<<blocks(size, 256), 256>>>(input, edges, size, bits, nullptr, 0);
+    pack_lower<<<blocks(size, 256), 256>>>(input, edges, size, bits, nullptr, 0, n - 1);
     return;
   }
   const unsigned shift = ordering == Ordering::slices ? 5 : 0;
   const Count stride = sample_rank ? (shift ? 16 : 8) : 1;
   Vertex* ids = rank_groups(input, size, shift, stride, n);
-  pack_lower<<<blocks(size, 256), 256>>>(input, edges, size, bits, ids, shift);
+  pack_lower<<<blocks(size, 256), 256>>>(input, edges, size, bits, ids, shift, n - 1);
   device_free(ids);
 }
 
@@ -661,14 +666,15 @@ void measure_count(const Config& config, bool print_info, unsigned grid,
 template <unsigned words>
 void count_packed(const PackedEdge* input, Count nnz, unsigned bits, const Config& config,
                   bool print_info, cudaEvent_t start, cudaEvent_t stop) {
-  DenseStrips<words> mat(input, nnz, bits, config.padded_vertices());
+  const Vertex n = config.padded_vertices();
+  DenseStrips<words> mat(input, nnz, bits, n, bits ? 0 : n - 1);
   mat.select();
   measure_count(config, print_info, mat.grid(), start, stop, [&](dim3 threads, TriangleCount* partials) {
     mat.count(mat, threads, partials);
   });
 }
 
-// One slot stores a 128 x 16 tile of L, including both 8-column B halves.
+// One slot stores a 128 x 16 tile of mirrored U, including both 8-column B halves.
 // The slot is shared by all three roles (A, B and closing-edge bitmap).
 // The key is (source strip, destination tile). A real key never uses bit 63.
 using TileKey = unsigned long long;
@@ -677,6 +683,7 @@ constexpr unsigned max_probes = 96;
 constexpr unsigned tile_words = 16 * 4;
 
 struct TileStorage {
+  Vertex last;  // Last ID after padding to a full 128-vertex strip.
   Mask* mat;
   Mask* active;
 
@@ -745,11 +752,11 @@ struct alignas(16) StripTile {
   Mask active;
 };
 
-__device__ uint2 strip_endpoints(PackedEdge edge, const Vertex* rank) {
+__device__ uint2 strip_endpoints(PackedEdge edge, const Vertex* rank, Vertex last) {
   const Vertex a = edge >> 32, b = Vertex(edge);
   const Vertex x = rank[a >> 7] * 128 + (a & 127);
   const Vertex y = rank[b >> 7] * 128 + (b & 127);
-  return {min(x, y), max(x, y)};
+  return upper_coordinates(min(x, y), max(x, y), last);
 }
 
 // Two bits per 16-vertex source group indicate occupied destination halves.
@@ -787,7 +794,7 @@ __global__ void bitmap_tiles(const PackedEdge* edges, Count size, const Vertex* 
   // Only the first one needs to set the occupancy bit.
   constexpr PackedEdge local = (PackedEdge{15} << 32) | 15u;
   if (mark && p && !((edges[p - 1] ^ edge) & ~local)) return;
-  const auto [i, k] = strip_endpoints(edge, rank);
+  const auto [i, k] = strip_endpoints(edge, rank, strips.last);
   const Count q = i >> 7, v = k >> 4;
   if constexpr (mark) {
     const Count word = q * strips.stride + (v >> 5);
@@ -822,7 +829,7 @@ __global__ void insert_tiles(const PackedEdge* edges, Count size, const Vertex* 
                              SparseStrips strips, Count* counts, Count* failed) {
   const Count p = thread_index();
   if (p >= size) return;
-  const auto [i, k] = strip_endpoints(edges[p], rank);
+  const auto [i, k] = strip_endpoints(edges[p], rank, strips.last);
   const Count q = i >> 7;
   const TileKey key = (TileKey(q) << 32) | (k >> 4);
   const unsigned peers = __match_any_sync(__activemask(), key);
@@ -958,6 +965,7 @@ void launch_strips(Strips strips, const Count* starts, const StripTile* tiles, C
 bool try_bitmap_strips(const PackedEdge* input, Count nnz, Count capacity, Count groups, Count stride,
                        const Config& config, bool print_info, cudaEvent_t start, cudaEvent_t stop) {
   BitmapStrips strips{};
+  strips.last = groups * 128u - 1;
   strips.stride = stride;
   const Count words = groups * stride;
   device_alloc(&strips.occupied, words * sizeof(Mask));
@@ -1005,6 +1013,7 @@ bool try_sparse_strips(const PackedEdge* input, Count nnz, Count capacity, bool 
                              config, print_info, start, stop);
 
   SparseStrips strips{};
+  strips.last = groups * 128u - 1;
   strips.capacity = capacity;
   device_alloc(&strips.keys, capacity * sizeof(TileKey));
   cudaMemset(strips.keys, 0xff, capacity * sizeof(TileKey));
@@ -1050,8 +1059,10 @@ bool try_sparse_strips(const PackedEdge* input, Count nnz, Count capacity, bool 
   return complete;
 }
 
-// All three layouts compute masked L L^T. A and B intersect earlier
-// neighbors of v and k, and L[k,v] selects the valid output entries.
+// All layouts compute (U U^T) masked by U in the selected vertex order.
+// For i < v < k, intersect rows i and v at k and require U[i,v].
+// Mirroring after ranking maps (k,v,i) to increasing physical IDs, so
+// the shared lower-layout kernels see the same gate and count each trio once.
 void count_triangles(const std::vector<EdgeChunk>& chunks, const Config& config,
                      const PackedEdge* resident, bool print_info) {
   Count nnz = config.input_edges;
@@ -1109,13 +1120,13 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, const Config& config,
     else sample_rank = false;
   }
 
-  // Group by (source slice q, destination v). OR reduction combines
+  // Group by mirrored U column slice and row. OR reduction combines
   // duplicate and reversed edges regardless of the order of the lane bits.
   const unsigned bits = 32 - __builtin_clz(n - 1);
   if (resident && ordering == Ordering::original && bits <= 27 && nnz >= 32768 &&
       can_sort_by_slice(input, nnz)) {
-    Count* starts = group_offsets(input, nnz, 32, n);
-    order_lower<<<n / 32, sort_threads>>>(input, edges, starts, bits);
+    Count* starts = group_offsets(input, nnz, n);
+    order_upper<<<n / 32, sort_threads>>>(input, edges, starts, bits);
     device_free(starts);
   } else {
     orient_and_pack(input, edges, nnz, ordering, bits, n, sample_rank);
