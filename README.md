@@ -58,6 +58,16 @@ This produces:
 - `src/multi_gpu/target/release/rs`: the multi-GPU executable.
 
 ## 4. Run Single-GPU TriBIT
+
+This branch builds a single-GPU executable with one counting algorithm, masked `L × Lᵀ`. Build from source with `make single` to use it. The published image and the multi-GPU executable have separate implementations.
+
+1. Orient edges by vertex ID and compress the lower triangle `L` into 32-bit masks. OR combines duplicate and reversed edges.
+2. Assign one warp to each nonempty group of 16 destination IDs in a source slice. Keep its A masks in registers.
+3. For each group of eight candidate destinations, read B and the closing edges from the same compressed `L`. Skip groups with no valid closing edge.
+4. Use binary Tensor Core MMA for the intersections. For an output at `(v,k)`, accumulate the number of common earlier neighbors only if `L[k,v]` is set. Reduce the warp counts into a 64-bit total.
+
+The driver in [tribit.cu](src/single_gpu/tribit.cu) always launches [count_tiles<true>](src/common/tiles.cuh) for nonempty input. Ordinary GPU instructions handle indexing, masks and reduction. There is no upper matrix, vertex reordering or alternate intersection kernel. Sparse or highly skewed inputs may take substantially longer than on `main`.
+
 ```bash
 ./tribit -i wiki-Vote.mtx
 ```

@@ -49,9 +49,7 @@ def check_file(name, path, expected, error=None):
 
 
 def write_hub_graph(path, leaves, n=2**17 + 32):
-    # The degree-ranked clique occupies the last IDs, ending 32 vertices
-    # past a 256-bit boundary. Disperse its original IDs to exercise the
-    # ranked path. Each additional vertex closes exactly one triangle.
+    # Scatter the clique across many source slices. Each leaf closes one triangle.
     core = [1 + (i % 512) * 256 + i // 512 for i in range(4097)]
     with path.open("w") as stream:
         stream.write("%%MatrixMarket matrix coordinate pattern general\n")
@@ -67,6 +65,13 @@ def write_hub_graph(path, leaves, n=2**17 + 32):
 if __name__ == "__main__":
     rng = random.Random(42)
     check("empty", 1, [])
+    check("loops only", 33, [(1, 1), (33, 33)])
+    # Rows 65 and 80 share two earlier neighbors with 100. Only 65
+    # closes a triangle with 100. Row 81 is in the next aligned tile.
+    shared = [(i, v) for i in (1, 32) for v in (65, 80, 81, 100)]
+    check("empty gate", 100, shared)
+    check("partial gate", 100, shared + [(65, 100), (100, 65)])
+    check("both gate halves", 100, shared + [(65, 100), (81, 100)])
     check("singleton", 2, [(1, 2)])
     check("empty column groups", 130, [(1, 2), (1, 66), (1, 129), (2, 66)])
     check("dense", 133, list(combinations(range(1, 134), 2)))
@@ -80,98 +85,76 @@ if __name__ == "__main__":
     tiled += [(v, k) for v in middle for k in last[:27] if (v + k) % 3]
     tiled += [(v, k) for v in middle for k in middle if v < k and (v ^ k) & 1]
     check("masked rectangles", 171, tiled + [(b, a) for a, b in tiled[::9]])
-    # More vertices than entries disables the resident input copy.
-    # The tiled kernel still needs its index after early deduplication.
+    # The same rectangles must work when the input is packed in place.
     check("nonresident rectangles", 8193, tiled + tiled[::5])
-    # Cross 128- and 256-bit strip boundaries, including a partial final
-    # strip. Sorted edges favor four words. Shuffling breaks adjacency
-    # locality while preserving the graph and its eight-word intersections.
+    # Cross slice boundaries, shuffle input and reverse duplicate edges.
     pack_rng = random.Random(127)
     packed = [(i, k) for i in range(1, 530) for k in range(i + 1, 530)
               if pack_rng.random() < (0.50 if i <= 192 else 0.08)]
-    check("packed strips, ordered", 529, packed)
+    check("multi-slice, ordered", 529, packed)
     pack_rng.shuffle(packed)
-    check("packed strips, shuffled", 529, packed + [(b, a) for a, b in packed[::11]])
-    # Only the upper half of a 32-row A tile is occupied. Exercise bit
-    # 31, holes in B, and a final partial group of eight destinations.
+    check("multi-slice, shuffled", 529, packed + [(b, a) for a, b in packed[::11]])
+    # Only the last 16 IDs of a gate word are active. Include holes and a short final B group.
     mid = [v for v in range(273, 289) if v != 283]
     dst = [k for k in range(769, 1026) if k % 5 != 2]
     high_half = [(i, k) for i in range(1, 129) for k in mid + dst]
     high_half += [(v, k) for v in mid for k in dst if (v ^ k) & 1]
-    check("packed upper half", 1025, high_half)
-    # High local reuse without enough density to allocate the whole triangle.
-    # Include holes, a partial strip, both B halves and reversed duplicates.
+    check("gate second half", 1025, high_half)
+    # Exercise distant destination IDs and reversed duplicates.
     sparse = [(i, k) for i in range(1, 257)
               for k in [*range(i + 1, 385), *range(8161, 8194)]
               if (i * 3 + k) % 7]
-    check("sparse packed strips", 8193, sparse + [(k, i) for i, k in sparse[::13]])
-    check("hashed packed strips", 65536, sparse + [(k, i) for i, k in sparse[::13]])
-    # Each source/destination pair of strips occupies one 128 x 16 tile
-    # with 20 edges. This fits the exact bitmap budget (16 per tile),
-    # but would exceed the earlier conservative hash capacity.
+    check("distant rows", 8193, sparse + [(k, i) for i, k in sparse[::13]])
+    check("distant rows with padding", 65536, sparse + [(k, i) for i, k in sparse[::13]])
+    # Multiple source slices share many destination groups.
     budget = [(i, k) for group in range(1, 8193, 128) for i in (group, group + 1)
               for base in range(8193, 12289, 128) for k in range(base, base + 10)]
-    check("bitmap tile budget", 16384, budget + [(8193, 8194), (8194, 8193)])
-    # Local runs of eight adjacent neighbors trigger sparse packing but
-    # require more tiles than its bounded table. Fallback must count each
-    # triangle once despite partially successful insertions.
+    check("shared candidate groups", 16384, budget + [(8193, 8194), (8194, 8193)])
+    # Eight candidates per group with very few closing edges.
     overflow = [(i, k) for i in range(1, 4097, 128)
                 for base in range(4097, 8193, 16) for k in range(base, base + 8)]
-    check("sparse strip overflow", 16384, overflow + [(4097, 4098)])
-    check("hash probe overflow", 65536, overflow + [(4097, 4098)])
-    # More than 32K unique edges, with empty source groups and a partial
-    # group. The segmented sort must preserve destination order within a row.
+    check("sparse gates", 16384, overflow + [(4097, 4098)])
+    check("sparse gates with padding", 65536, overflow + [(4097, 4098)])
+    # Shuffled clique with empty source groups and a partial final group.
     clique = list(combinations([*range(1, 134), *range(514, 649)], 2))
     rng.shuffle(clique)
-    check("segmented source sort", 1024, clique + clique[::7])
-    # A regular graph with sorted upper rows. Leave gaps and use a partial
-    # last group. One late inversion or repeat must disable the fast path.
+    check("shuffled clique", 1024, clique + clique[::7])
+    # Input order and duplicate edges must not affect the compressed masks.
     ordered = [(i, j) for i in range(1, 8194) if (i - 1) // 32 != 15
                for j in range(i + 1, min(i + 9, 8194))]
     check("sorted upper rows", 8193, ordered)
     check("late inversion", 8193, ordered[:-2] + ordered[-2:][::-1])
     check("adjacent duplicate", 8193, ordered + [ordered[-1]])
     # The 32nd source and largest destination make an all-ones local key.
-    # Equal-valued padding must not corrupt the high column bits.
     maximum = [(i, j) for i in range(1, 8193) for j in range(i + 1, min(i + 7, 8193))]
     check("maximum local key", 8192, sorted(maximum + [(31, 8192), (32, 8192)]))
-    # The first column groups have 32 * 32 edges. A single extra edge
-    # exceeds one block's capacity and requires the general sort.
+    # Exercise a full 32-by-32 group and an extra destination.
     full = [(i, j) for i in range(1, 2049) for j in range(i + 1, min(i + 33, 2049))]
     check("full sorted group", 2048, full)
     check("oversized sorted group", 2048, sorted(full + [(1, 34)]))
-    # Pad the input with duplicates to retain the original vertex order and
-    # engage the bitmap index. Cluster rows with colliding bits in sparse
-    # buckets, including misses and hits more than 16 rows from a bucket end.
+    # Exercise colliding bits in sparse index buckets and long searches.
     cluster = [(1, 33)] + [(1, b) for b in range(3601, 3681)]
     cluster += [(33, b) for b in range(3601, 3681) if b % 3]
     check("sparse bucket collisions", 3904, cluster + [(1, 33)] * (3904 - len(cluster)))
     for n in (31, 32, 33, 65, 256, 1025):
         edges = [(rng.randint(1, n), rng.randint(1, n)) for _ in range(12 * n)]
         check(f"random {n}", n, edges)
-    # A skewed graph with long gaps exercises per-vertex ranking, the
-    # lower-column index, and duplicate edges in both orientations.
+    # Skewed input with gaps and duplicate edges in both orientations.
     hubs = [(a, b) for a in range(1, 21) for b in range(1025, 2049)]
     rng.shuffle(hubs)
     check("skewed", 2048, hubs + [(b, a) for a, b in hubs[::3]] + [(1, 2), (1025, 1026)])
-    # High endpoint skew and a long run of adjacent edges. The star
-    # leaves disappear, while two triangles survive. Reversals can keep
-    # a leaf in the filtered input but must not add triangles.
+    # Only two triangles survive after duplicate removal.
     star = [(1, i) for i in range(2, 65537)]
-    check("leaf pruning", 65536, star + [(2, 3), (4, 5), (3, 2), (6, 1)])
+    check("star plus two triangles", 65536, star + [(2, 3), (4, 5), (3, 2), (6, 1)])
     check("star with duplicate", 65536, star + [(65536, 1)])
-    # Surviving endpoints cross word boundaries, including the final bit
-    # of the last word. Shuffling separates repeated occurrences across
-    # warps and mixes first and second endpoint updates to the same word.
+    # Shuffle endpoints around word boundaries, including the last bit.
     survivors = [2, 31, 32, 33, 63, 64, 65, 1024, 1025, 65535, 65536]
     core = list(combinations(survivors, 2))
     shuffled = star + core + [(b, a) for a, b in core[::3]]
     random.Random(72).shuffle(shuffled)
-    check("leaf bitmap rank", 65536, shuffled)
-    # A star plus a matching leaves many IDs after compaction and forces
-    # the next degree pass to process a partially filled final word.
-    check("leaf bitmap matching", 65536, star + [(i, i + 1) for i in range(2, 32001, 2)])
-    # Enough nonlocal, degree-ranked upper masks to sort work by column.
+    check("star with clique", 65536, shuffled)
+    check("star with matching", 65536, star + [(i, i + 1) for i in range(2, 32001, 2)])
+    # Many distant candidate vertices with few closing edges.
     grouped = [(v, h) for v in range(8193, 50001) for h in rng.sample(range(1, 4097), 3)]
     grouped += [(a, a + 1) for a in range(1, 4096)]
     rng.shuffle(grouped)
@@ -182,8 +165,7 @@ if __name__ == "__main__":
     check("local groups", 20001, local)
     # Large gap between the last useful candidate and the end of row 1.
     check("short column", 513, [(1, b) for b in range(2, 514)] + [(2, 33), (2, 34)])
-    # Exercise multiple MMA iterations, partially filled warps, and both
-    # sparse and directly indexed masks after vertex reordering.
+    # Multiple MMA iterations and partially filled warps.
     mixed = list(combinations(range(1, 150), 2))
     mixed += [(a, b) for a in range(1, 150, 7) for b in range(150, 1024, 19)]
     rng.shuffle(mixed)
@@ -197,23 +179,19 @@ if __name__ == "__main__":
     high = 2**32 - 32
     check("high IDs", high, list(combinations([1, 2**31 + 1, high - 32, high], 2)))
     check("parallel input", 128, list(combinations(range(1, 65), 2)), repeats=600)
-    # Cross the duplicate detector's first grid stride. One internal edge
-    # closes a triangle with every vertex in the other partition.
+    # One internal edge closes a triangle with every vertex in the other partition.
     bipartite = [(i, j) for i in range(1, 1025) for j in range(1025, 2049)]
     bipartite.append((1023, 1024))
     check("large unique input", 2048, bipartite)
     # A late duplicate must also leave offsets for subsequent rows intact.
     bipartite.extend([(2048, 1024), (2046, 2047), (2046, 2048), (2047, 2048)])
     check("late reversed duplicate", 2048, bipartite)
-    # No remaining row tasks in the clique-only case. With leaves, both
-    # kernels must contribute, including across all hub width boundaries.
+    # Large counts must fit in the 64-bit reduction.
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "hubs.mtx"
         for leaves in (0, 40000):
             expected = write_hub_graph(path, leaves)
-            check_file(f"hub bands with {leaves} leaves", path, expected)
-        # Add enough residual tasks to group by column. The last 32 IDs
-        # need a 17th column bit that the grouping key can omit.
+            check_file(f"dispersed clique with {leaves} leaves", path, expected)
         expected = write_hub_graph(path, 114688, n=2**21 + 32)
         check_file("wide hub column IDs", path, expected)
     check("invalid dimension", high + 1, [], error="padded")
