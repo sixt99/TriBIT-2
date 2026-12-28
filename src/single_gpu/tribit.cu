@@ -255,7 +255,7 @@ EdgeChunk read_chunk(const std::string& path, std::streamoff begin, std::streamo
   return chunk;
 }
 
-Count read_mtx(const std::string& path, std::vector<EdgeChunk>& chunks) {
+Count read_mtx(const std::string& path, std::vector<EdgeChunk>& chunks, Vertex& input_vertices) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) throw std::runtime_error("cannot open " + path);
   const std::streamoff length = file.tellg();
@@ -270,6 +270,7 @@ Count read_mtx(const std::string& path, std::vector<EdgeChunk>& chunks) {
     throw std::runtime_error("expected a nonempty square Matrix Market matrix");
   if (rows > max_dimension)
     throw std::runtime_error("matrix dimension exceeds the padded 32-bit limit of " + std::to_string(max_dimension));
+  input_vertices = static_cast<Vertex>(rows);
   N = static_cast<Vertex>((rows + 31) / 32 * 32);
 
   const std::streamoff begin = file.eof() ? length : static_cast<std::streamoff>(file.tellg());
@@ -302,6 +303,7 @@ Count read_mtx(const std::string& path, std::vector<EdgeChunk>& chunks) {
 struct Config {
   std::string input_file;
   Count input_edges = 0;  // Non-loop records before peeling or deduplication.
+  Vertex input_vertices = 0;  // Matrix dimension before GPU padding.
 };
 
 std::string get_usage(const char* program_name) {
@@ -1149,6 +1151,8 @@ void print_summary(const Config& config, uint64_t total_num_blocks, float ms_pre
       "                 Triangle Counting Summary\n"
       "============================================================\n"
       "Graph              : %s\n"
+      "Edges              : %" PRIu32 "\n"
+      "Vertices           : %" PRIu32 "\n"
       "Blocks of threads  : %" PRIu64 "\n"
       "Preprocessing (ms) : %.3f\n"
       "Kernel (ms)        : %.3f\n"
@@ -1157,8 +1161,8 @@ void print_summary(const Config& config, uint64_t total_num_blocks, float ms_pre
       "Triangles/sec      : %.2f\n"
       "Input GEdges/sec   : %.3f\n"
       "============================================================\n",
-      config.input_file.c_str(), total_num_blocks, ms_preprocessing, ms, total_ms, tc,
-      triangles_per_sec, input_gedges_per_sec);
+      config.input_file.c_str(), config.input_edges, config.input_vertices, total_num_blocks,
+      ms_preprocessing, ms, total_ms, tc, triangles_per_sec, input_gedges_per_sec);
 }
 
 enum class Ordering { original, slices, vertices };
@@ -2372,7 +2376,7 @@ int main(int argc, char* argv[]) {
   auto context = std::async(std::launch::async, [] { return cudaFree(nullptr); });
   std::vector<EdgeChunk> chunks;
   try {
-    config.input_edges = read_mtx(config.input_file, chunks);
+    config.input_edges = read_mtx(config.input_file, chunks, config.input_vertices);
   } catch (const std::exception& error) {
     std::cerr << "Input error: " << error.what() << '\n';
     return EXIT_FAILURE;
