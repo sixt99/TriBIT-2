@@ -61,12 +61,17 @@ This produces:
 
 This branch builds a single-GPU executable with one counting algorithm, masked `L × Lᵀ`. Build from source with `make single` to use it. The published image and the multi-GPU executable have separate implementations.
 
-1. Orient edges by vertex ID and compress the lower triangle `L` into 32-bit masks. OR combines duplicate and reversed edges.
-2. Assign one warp to each nonempty group of 16 destination IDs in a source slice. Keep its A masks in registers.
-3. For each group of eight candidate destinations, read B and the closing edges from the same compressed `L`. Skip groups with no valid closing edge.
-4. Use binary Tensor Core MMA for the intersections. For an output at `(v,k)`, accumulate the number of common earlier neighbors only if `L[k,v]` is set. Reduce the warp counts into a 64-bit total.
+[The single-GPU driver](src/single_gpu/tribit.cu) samples the input to choose a layout and ordering. Depending on locality and degree skew, it can rank vertices, slices or strips by degree. On eligible leaf-heavy inputs it removes edges incident to vertices seen only once and compacts the surviving IDs. Every triangle needs two incident edges at each vertex.
 
-The driver in [tribit.cu](src/single_gpu/tribit.cu) always launches [count_tiles<true>](src/common/tiles.cuh) for nonempty input. Ordinary GPU instructions handle indexing, masks and reduction. There is no upper matrix, vertex reordering or alternate intersection kernel. Sparse or highly skewed inputs may take substantially longer than on `main`.
+| Layout of L | Source bits per intersection | Lookup |
+|---|---:|---|
+| [Indexed tiles](src/common/tiles.cuh) | 32, padded to 128 | Compressed columns with a row index |
+| [Sparse strips](src/single_gpu/tribit.cu) | 128 | Bitmap rank or bounded hash table |
+| [Dense strips](src/common/strips.cuh) | 128 or 256 | Packed triangular array |
+
+All layouts compute the same sum. For each pair `v < k`, binary Tensor Core MMA counts common earlier neighbors `i` in rows `v` and `k` of L. Only entries with closing edge `L[k,v]` contribute. This assigns each triangle `i < v < k` to one pair and one source slice or strip. OR combines duplicate and reversed edges.
+
+If sparse strips exceed their storage budget, counting falls back to indexed LLᵀ tiles. No path builds U or uses scalar intersections to count triangles. Ordinary GPU instructions still handle indexing, closing-edge masks and the 64-bit reduction.
 
 ```bash
 ./tribit -i wiki-Vote.mtx

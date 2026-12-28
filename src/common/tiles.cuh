@@ -48,7 +48,8 @@ struct TileLookup {
 // For i < v < k, intersect c_{q,v} and c_{q,k} over i in slice q.
 // Output (v,k) counts only when the bit for v in c_{j,k} confirms v -> k.
 // The strict orientation in L then assigns each triangle to exactly one tile.
-template <bool diagonal>
+// The lookup must use the same bucket layout as index_lower.
+template <bool diagonal, bool degree_ranked = false>
 __global__ void count_tiles(const Count* tiles, Count size, TileInput a, TileLookup b_index,
                             Vertex n, TriangleCount* tc_partials) {
   const auto [mask_l, rows_l, set_ptr_l, directory] = b_index;
@@ -90,7 +91,7 @@ __global__ void count_tiles(const Count* tiles, Count size, TileInput a, TileLoo
     Mask gate = 0, col = 0;
     if (pos < limit) {
       const Vertex k = rows_l[pos];
-      const Mask hit = indexed_lower<false>(k, lookup_j, lo, hi, rows_l, mask_l, directory, n);
+      const Mask hit = indexed_lower<degree_ranked>(k, lookup_j, lo, hi, rows_l, mask_l, directory, n);
       gate = scan_j ? mask_l[pos] : hit;
       col = scan_j ? hit : mask_l[pos];
       gate = col ? gate & relevant : 0;

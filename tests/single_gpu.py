@@ -94,6 +94,11 @@ if __name__ == "__main__":
     check("multi-slice, ordered", 529, packed)
     pack_rng.shuffle(packed)
     check("multi-slice, shuffled", 529, packed + [(b, a) for a, b in packed[::11]])
+    # Dense clique with low adjacent reuse. Hit both sides of the
+    # 256-source boundary and leave a partially populated final strip.
+    wide = list(combinations(range(1, 514), 2))
+    pack_rng.shuffle(wide)
+    check("wide dense strips", 768, wide)
     # Only the last 16 IDs of a gate word are active. Include holes and a short final B group.
     mid = [v for v in range(273, 289) if v != 283]
     dst = [k for k in range(769, 1026) if k % 5 != 2]
