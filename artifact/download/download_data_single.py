@@ -1,8 +1,10 @@
-from datetime import datetime
-import subprocess
 import argparse
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory, TemporaryFile
+
 import ssgetpy
-import os
 
 start_time = datetime.now()
 print(f"Begin: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
@@ -18,7 +20,16 @@ with open(args.input, 'r') as file:
 total = len(names)
 print(f'{total} graphs detected')
 
-os.makedirs(args.output, exist_ok=True)
+output = Path(args.output)
+output.mkdir(parents=True, exist_ok=True)
+
+# Reclaim interrupted downloads before starting another large transfer.
+# Only remove archives belonging to graphs in this input list.
+for entry in names:
+    archive = output / f"{Path(entry).name}.tar.gz"
+    if archive.is_file() and not archive.is_symlink():
+        archive.unlink()
+        print(f"Removed leftover archive: {archive.name}", flush=True)
 
 for index, name in enumerate(names, start=1):
     progress = f"[{index}/{total}]"
@@ -43,26 +54,29 @@ for index, name in enumerate(names, start=1):
     match = exact[0]
 
     # Skip if already existing
-    extracted_path = f"{args.output}/{match.name}"
-    if os.path.exists(extracted_path):
+    extracted_path = output / match.name
+    if extracted_path.exists():
         print(f"{progress} SKIPPING (already exists): {match.name}")
         continue
 
     # Build URL and download
     url = f"https://sparse.tamu.edu/MM/{match.group}/{match.name}.tar.gz"
-    out_path = f"{args.output}/{match.name}.tar.gz"
     print(f"{progress} Downloading {match.name} from {url}", flush=True)
-    result = subprocess.run(
-        ["curl", "-fL", "-o", out_path, url],
-        capture_output=True, text=True
-    )
-
-    if result.returncode != 0:
-        print(f"{progress} FAILED: {name} — {result.stderr.strip()}")
-    else:
-        # Extract and remove tar file 
-        subprocess.run(["tar", "-xzf", out_path, "-C", f"{args.output}"])
-        os.remove(out_path)
+    try:
+        # An unnamed file releases its space even if the process is killed.
+        with TemporaryFile(dir=output) as archive, TemporaryDirectory(dir=output) as temp:
+            subprocess.run(["curl", "-fsSL", url], stdout=archive,
+                           stderr=subprocess.PIPE, text=True, check=True)
+            archive.seek(0)
+            subprocess.run(["tar", "-xzf", "-", "-C", temp], stdin=archive,
+                           capture_output=True, text=True, check=True)
+            # Only a complete extraction should trigger SKIPPING on the next run.
+            (Path(temp) / match.name).rename(extracted_path)
+    except subprocess.CalledProcessError as error:
+        message = " ".join(error.stderr.splitlines())
+        print(f"{progress} FAILED: {name} — {message}")
+    except OSError as error:
+        print(f"{progress} FAILED: {name} — {error}")
 
 end_time = datetime.now()
 print(f"End: {end_time.strftime('%Y-%m-%d %H:%M:%S')}")
