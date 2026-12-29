@@ -72,13 +72,19 @@ if __name__ == "__main__":
     check("empty gate", 100, shared)
     check("partial gate", 100, shared + [(65, 100), (100, 65)])
     check("both gate halves", 100, shared + [(65, 100), (81, 100)])
-    # Four source words, gate bits in each quarter of the next slice,
+    # Several source bytes, gate bits in both halves of a 16-ID group,
     # and a partially populated final slice. Repeat edges in reverse.
     sources = [1, 32, 33, 64, 65, 96, 97, 128]
     rows = [129, 144, 161, 176, 193, 208, 225, 240, 256, 257, 259]
     wide = [(a, b) for a in sources for b in rows if (a + b) % 3]
     wide += list(combinations(rows, 2))
-    check("128-bit row masks and gates", 259, wide + [(b, a) for a, b in wide[::3]])
+    check("byte masks and gates", 259, wide + [(b, a) for a, b in wide[::3]])
+    # The same k occurs in both gate bytes. Vary the list lengths to
+    # exercise both scanning the gate and assembling it via two lookups.
+    for extra in (0, 100):
+        pairs = [(1, v) for v in [17, 24, 25, 32, 33] + list(range(34, 34 + extra))]
+        pairs += [(v, 33) for v in (17, 24, 25, 32)]
+        check(f"split gate {extra}", 135, pairs + [(33, 25)])
     check("singleton", 2, [(1, 2)])
     check("empty column groups", 130, [(1, 2), (1, 66), (1, 129), (2, 66)])
     check("dense", 133, list(combinations(range(1, 134), 2)))
