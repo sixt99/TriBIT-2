@@ -242,8 +242,8 @@ struct Popc_Custom {
 __global__ void group_ends(const PackedEdge* edges, Count size, unsigned bits, Count* ends) {
   const Count i = thread_index();
   if (i >= size) return;
-  const Vertex group = edges[i] >> (bits + 3);
-  if (i + 1 == size || edges[i + 1] >> (bits + 3) != group) ends[group] = i + 1;
+  const Vertex group = edges[i] >> (bits + 4);
+  if (i + 1 == size || edges[i + 1] >> (bits + 4) != group) ends[group] = i + 1;
 }
 
 constexpr unsigned sort_threads = 128;
@@ -252,7 +252,7 @@ constexpr Count group_capacity = sort_threads * keys_per_thread;
 
 // The block sort needs strictly increasing (source, destination) edges and
 // bounded groups. A sorted group overflows if two entries group_capacity
-// apart share the high 29 source bits.
+// apart share the high 28 source bits.
 __global__ void detect_violation(const PackedEdge* edges, Count size, Count* flag) {
   for (Count base = blockIdx.x * blockDim.x; base < size - 1; base += gridDim.x * blockDim.x) {
     const Count i = base + threadIdx.x;
@@ -260,7 +260,7 @@ __global__ void detect_violation(const PackedEdge* edges, Count size, Count* fla
     if (i + 1 < size) {
       bad = edges[i] >= edges[i + 1];
       if (i + group_capacity < size)
-        bad |= (edges[i] >> 35) == (edges[i + group_capacity] >> 35);
+        bad |= (edges[i] >> 36) == (edges[i + group_capacity] >> 36);
     }
     if (__syncthreads_or(bad)) {
       if (threadIdx.x == 0) atomicExch(flag, 1u);
@@ -292,24 +292,24 @@ __global__ void order_lower(const PackedEdge* edges, PackedEdge* packed, const C
 
   // Padding can tie a real maximum key. It must match all its bits even
   // outside the radix range so either one produces the same packed edge.
-  const unsigned pad = (PackedEdge{1} << (bits + 3)) - 1;
+  const unsigned pad = (PackedEdge{1} << (bits + 4)) - 1;
   unsigned keys[keys_per_thread];
   #pragma unroll
   for (unsigned j = 0; j < keys_per_thread; ++j) {
     const unsigned i = threadIdx.x + sort_threads * j;
     const PackedEdge edge = i < size ? edges[first + i] : 0;
-    keys[j] = i < size ? (static_cast<Vertex>(edge) << 3) | ((edge >> 32) & 7) : pad;
+    keys[j] = i < size ? (static_cast<Vertex>(edge) << 4) | ((edge >> 32) & 15) : pad;
   }
-  Sort(storage).SortBlockedToStriped(keys, 0, bits + 3);
+  Sort(storage).SortBlockedToStriped(keys, 0, bits + 4);
   #pragma unroll
   for (unsigned j = 0; j < keys_per_thread; ++j) {
     const unsigned i = threadIdx.x + sort_threads * j;
-    if (i < size) packed[first + i] = (PackedEdge{col} << (bits + 3)) | keys[j];
+    if (i < size) packed[first + i] = (PackedEdge{col} << (bits + 4)) | keys[j];
   }
 }
 
 Count* group_offsets(const PackedEdge* edges, Count size, unsigned bits, Vertex n) {
-  const Count groups = (n - 1) / 8 + 1;
+  const Count groups = (n - 1) / 16 + 1;
   Count* offsets;
   device_alloc(&offsets, (groups + 1) * sizeof(Count));
   cudaMemset(offsets, 0, (groups + 1) * sizeof(Count));
@@ -598,13 +598,13 @@ Vertex* rank_groups(const PackedEdge* input, Count size, unsigned shift, Count s
 void orient_and_pack(const PackedEdge* input, PackedEdge* edges, Count size, Ordering ordering,
                      unsigned bits, Vertex n, bool sample_rank = false) {
   if (ordering == Ordering::original) {
-    pack_lower<3><<<blocks(size, 256), 256>>>(input, edges, size, bits, nullptr, 0);
+    pack_lower<4><<<blocks(size, 256), 256>>>(input, edges, size, bits, nullptr, 0);
     return;
   }
   const unsigned shift = ordering == Ordering::slices ? 5 : 0;
   const Count stride = sample_rank ? (shift ? 16 : 8) : 1;
   Vertex* ids = rank_groups(input, size, shift, stride, n);
-  pack_lower<3><<<blocks(size, 256), 256>>>(input, edges, size, bits, ids, shift);
+  pack_lower<4><<<blocks(size, 256), 256>>>(input, edges, size, bits, ids, shift);
   device_free(ids);
 }
 
@@ -637,25 +637,25 @@ void measure_count(const Config& config, bool print_info, unsigned grid,
   if (print_info) print_summary(config, grid, prep_ms, kernel_ms, tc);
 }
 
-// Sorting omits the low three lane bits. Each run represents exactly
-// one nonempty (8-vertex slice, row) pair, even with repeated edges.
+// Sorting omits the low four lane bits. Each run represents exactly
+// one nonempty (16-vertex slice, row) pair, even with repeated edges.
 struct BitmapStart {
   const PackedEdge* edges;
   __device__ bool operator()(Count p) const {
-    return !p || (edges[p] >> 3) != (edges[p - 1] >> 3);
+    return !p || (edges[p] >> 4) != (edges[p - 1] >> 4);
   }
 };
 
 __global__ void emit_bitmaps(const PackedEdge* edges, Count nnz, const Count* starts,
-                             Count size, unsigned bits, GlobalIndex* keys, uint8_t* masks) {
+                             Count size, unsigned bits, GlobalIndex* keys, uint16_t* masks) {
   const Count p = thread_index();
   if (p >= size) return;
   const Count begin = starts[p], end = p + 1 == size ? nnz : starts[p + 1];
-  const PackedEdge key = edges[begin] >> 3;
+  const PackedEdge key = edges[begin] >> 4;
   keys[p] = ((key >> bits) << 32) | (key & ((PackedEdge{1} << bits) - 1));
-  uint8_t m = 0;
+  uint16_t m = 0;
   for (Count i = begin; i < end; ++i)
-    m |= 1u << (7 - (edges[i] & 7));
+    m |= 1u << (15 - (edges[i] & 15));
   masks[p] = m;
 }
 
@@ -701,23 +701,23 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, const Config& config,
   // Group by (source slice q, destination v). OR reduction combines
   // duplicate and reversed edges regardless of the order of the lane bits.
   const unsigned bits = 32 - __builtin_clz(n - 1);
-  if (resident && ordering == Ordering::original && bits <= 29 && nnz >= 32768 &&
+  if (resident && ordering == Ordering::original && bits <= 28 && nnz >= 32768 &&
       can_sort_by_slice(input, nnz)) {
     Count* starts = group_offsets(input, nnz, 32, n);
-    order_lower<<<blocks(n, 8), sort_threads>>>(input, edges, starts, bits);
+    order_lower<<<blocks(n, 16), sort_threads>>>(input, edges, starts, bits);
     device_free(starts);
   } else {
     orient_and_pack(input, edges, nnz, ordering, bits, n, sample_rank);
     EdgeScratch scratch;
-    radix_sort(edges, nnz, 3, 2 * bits, scratch);
+    radix_sort(edges, nnz, 4, 2 * bits, scratch);
   }
-  // Allocate one byte per occupied (slice, row) pair.
+  // Allocate two bytes per occupied (slice, row) pair.
   Count* starts;
   const Count size = select_tiles(BitmapStart{edges}, nnz, starts);
   GlobalIndex* keys;
-  uint8_t* masks;
+  uint16_t* masks;
   device_alloc(&keys, size * sizeof(GlobalIndex));
-  device_alloc(&masks, size * sizeof(uint8_t));
+  device_alloc(&masks, size * sizeof(uint16_t));
   emit_bitmaps<<<blocks(size, 256), 256>>>(edges, nnz, starts, size, bits, keys, masks);
   device_free(starts);
   device_free(edges);
@@ -725,18 +725,18 @@ void count_triangles(const std::vector<EdgeChunk>& chunks, const Config& config,
   // Index L once for both the B operand and the closing-edge mask.
   Vertex* rows;
   device_alloc(&rows, size * sizeof(Vertex));
-  Count* offsets = lower_offsets<8>(keys, rows, size, n);
+  Count* offsets = lower_offsets<16>(keys, rows, size, n);
   uint2* directory;
   device_alloc(&directory, size * sizeof(uint2));
   check_cuda(cudaMemset(directory, 0, size * sizeof(uint2)));
   const bool ranked = ordering == Ordering::vertices;
-  const auto build_index = ranked ? index_lower<true, uint8_t> : index_lower<false, uint8_t>;
+  const auto build_index = ranked ? index_lower<true, uint16_t> : index_lower<false, uint16_t>;
   build_index<<<blocks(size, 256), 256>>>(masks, keys, offsets, directory, size, n);
 
   Count* tiles;
   const Count tile_count = select_tiles(TileStart{keys}, size, tiles);
   const unsigned grid = blocks(tile_count, warps_per_block);
-  const auto count = ranked ? count_tiles<true, true, uint8_t> : count_tiles<true, false, uint8_t>;
+  const auto count = ranked ? count_tiles<true, true, uint16_t> : count_tiles<true, false, uint16_t>;
   measure_count(config, print_info, grid, start, stop, [&](dim3 threads, TriangleCount* partials) {
     count<<<grid, threads>>>(tiles, tile_count, {keys, masks, rows, offsets},
                              {masks, rows, offsets, directory}, n, partials);

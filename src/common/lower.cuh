@@ -199,8 +199,8 @@ __global__ void index_lower(const Bitmap* mask_l, const GlobalIndex* idxs_l, con
   const Vertex k = static_cast<Vertex>(key);
   const Count start = set_ptr_l[j], end = set_ptr_l[j + 1];
   // Directory buckets still describe 32 consecutive destination IDs.
-  // Each 8-bit source slice has its own independent [start,end) range.
-  const Vertex base = sizeof(Bitmap) == 1 ? j / 4 : j;
+  // Each 16-bit source slice has its own independent [start,end) range.
+  const Vertex base = j / (sizeof(Mask) / sizeof(Bitmap));
   index_entry<degree_ranked>(mask_l, directory, idx_l, base, k, start, end, n);
 }
 

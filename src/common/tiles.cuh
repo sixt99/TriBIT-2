@@ -3,7 +3,7 @@
 #include "lower.cuh"
 
 // Each run holds c_{q,v} for up to sixteen consecutive vertex IDs v in
-// one 32-bit or two 8-bit gate slices. Keep the compressed positions, including any holes in v.
+// one 16-bit or 32-bit gate slice. Keep the compressed positions, including any holes in v.
 struct TileStart {
   const GlobalIndex* idxs_l;
   __device__ bool operator()(Count p) const {
@@ -60,15 +60,15 @@ __global__ void count_tiles(const Count* tiles, Count size, TileInput<Bitmap> a,
   const unsigned t = threadIdx.x;
   const Count first = tiles[tile];
   const GlobalIndex key = a.keys[first];
-  constexpr bool bytes = sizeof(Bitmap) == 1;
-  const Vertex q = key >> 32;
-  // A covers an aligned 16-ID group, spanning at most two byte masks.
-  const Vertex j = bytes ? (Vertex(key) >> 4) * 2 : Vertex(key) >> 5;
-  const Count end_q = set_ptr_l[q + 1];
+  constexpr unsigned width = sizeof(Bitmap) * 8;
+  static_assert(width == 16 || width == 32);
+  // One 16-bit gate covers the entire aligned group of 16 vertex IDs.
+  const Vertex q = key >> 32, j = Vertex(key) / width;
+  const Count end_q = set_ptr_l[q + 1], start = set_ptr_l[j], end = set_ptr_l[j + 1];
   // Off-diagonal k belongs to a later partition. Its offsets are
   // unrelated to positions in A, and the entire q list is eligible.
   const Count first_k = diagonal ? first + 1 : set_ptr_l[q];
-  if (first_k >= end_q) return;
+  if (start == end || first_k >= end_q) return;
   const Count end_a = diagonal ? end_q : a.offsets[q + 1];
   // Lane quartet r holds rows r and r+8. Use the actual IDs for
   // membership tests because missing vertices have no entry in L.
@@ -76,7 +76,7 @@ __global__ void count_tiles(const Count* tiles, Count size, TileInput<Bitmap> a,
   const Vertex v = p < end_a ? a.rows[p] : UINT32_MAX;
   const Vertex v2 = p + 8 < end_a ? a.rows[p + 8] : UINT32_MAX;
   const Vertex group = Vertex(key) >> 4;
-  constexpr unsigned gate_last = bytes ? 15 : 31;
+  constexpr unsigned gate_last = width - 1;
   const Mask bit = 1u << (gate_last - (v & gate_last));
   const Mask bit2 = 1u << (gate_last - (v2 & gate_last));
   // One bitmap per dot product, zero-extended into the first MMA word.
@@ -85,40 +85,21 @@ __global__ void count_tiles(const Count* tiles, Count size, TileInput<Bitmap> a,
   const Mask relevant = __reduce_or_sync(0xffffffff, (matA ? bit : 0) | (matA2 ? bit2 : 0));
   // k must occur in both columns. Probe the longer one using the index.
   // In q, k must follow the first v. The gate enforces v < k in either direction.
-  const Count middle = set_ptr_l[j + 1];
-  const Count start = bytes && !(relevant & 0xff00u) ? middle : set_ptr_l[j];
-  const Count end = bytes && (relevant & 0xffu) ? set_ptr_l[j + 2] : middle;
-  if (start == end) return;
   const bool scan_j = end - start < end_q - first_k;
   const Count begin = scan_j ? start : first_k;
   const Count limit = scan_j ? end : end_q;
   const Count lo = scan_j ? set_ptr_l[q] : start;
   const Count hi = scan_j ? end_q : end;
-  const Vertex lookup_j = scan_j ? q : j;
+  const Vertex lookup_j = (scan_j ? q : j) / (32 / width);
   TriangleCount result = 0;
   for (Count base = begin; base < limit; base += 32) {
     const Count pos = base + t;
     Mask gate = 0, col = 0;
     if (pos < limit) {
       const Vertex k = rows_l[pos];
-      if constexpr (bytes) {
-        if (scan_j) {
-          // A repeated k across slices contributes disjoint gate bits.
-          gate = (Mask(mask_l[pos]) << (pos < middle ? 8 : 0)) & relevant;
-          if (gate) col = indexed_lower<degree_ranked>(k, q / 4, lo, hi, rows_l, mask_l, directory, n);
-        } else {
-          // Assemble the matching 16-bit gate for this B column.
-          if (start < middle)
-            gate = indexed_lower<degree_ranked>(k, j / 4, start, middle, rows_l, mask_l, directory, n) << 8;
-          if (middle < end)
-            gate |= indexed_lower<degree_ranked>(k, (j + 1) / 4, middle, end, rows_l, mask_l, directory, n);
-          col = mask_l[pos];
-        }
-      } else {
-        const Mask hit = indexed_lower<degree_ranked>(k, lookup_j, lo, hi, rows_l, mask_l, directory, n);
-        gate = scan_j ? mask_l[pos] : hit;
-        col = scan_j ? hit : mask_l[pos];
-      }
+      const Mask hit = indexed_lower<degree_ranked>(k, lookup_j, lo, hi, rows_l, mask_l, directory, n);
+      gate = scan_j ? mask_l[pos] : hit;
+      col = scan_j ? hit : mask_l[pos];
       gate = col ? gate & relevant : 0;
     }
     const unsigned valid = __ballot_sync(0xffffffff, gate != 0);

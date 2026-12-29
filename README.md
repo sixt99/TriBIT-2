@@ -2,19 +2,17 @@
 
 This repository contains instructions to deploy and run TriBIT, an efficient triangle-counting algorithm that leverages binary TCUs, on both single-GPU and multi-GPU setups. For SC26 reproducibility, please see `artifact/README.md`.
 
-### Experimental single-GPU LLᵀ with 8-bit row bitmaps
+### Experimental single-GPU LLᵀ with 16-bit row bitmaps
 
-The `single-gpu-llt-8` branch stores a row ID and one byte per
-nonempty (8-vertex slice, row) pair in L. Each binary `m16n8k128`
-dot product uses eight bits and pads the remaining 120 with zeros.
+The `single-gpu-llt-16` branch stores a row ID and two bytes per
+nonempty (16-vertex slice, row) pair in L. Each binary `m16n8k128`
+dot product uses 16 bits and pads the remaining 112 with zeros.
 Row IDs, offsets and directory presence bits remain 32-bit.
 
-A tile can span two 8-bit closing-edge masks because it covers 16
-aligned vertex IDs. When scanning B, the warp combines the two gate
-bytes for each candidate. When scanning the gate lists, it tests
-each half separately. A candidate in both lists contributes disjoint
-sets of rows. The single-GPU branch retains adaptive ordering and
-leaf pruning. Multi-GPU execution keeps its original layouts.
+One closing-edge bitmap covers exactly the aligned group of 16 vertex
+IDs assigned to an A tile. The warp uses the original vertex IDs to
+test gate bits even when some rows are missing. Adaptive ordering and
+leaf pruning remain enabled. Multi-GPU execution keeps its original layouts.
 
 ## 1. Prerequisites
 
