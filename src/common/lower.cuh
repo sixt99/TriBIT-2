@@ -4,6 +4,7 @@
 
 // Pack [column group | row | lane] into 2*bits. The lower reduction
 // combines lanes with OR, so their order and multiplicity do not matter.
+template <unsigned lane_bits = 5>
 __global__ void pack_lower(const PackedEdge* input, PackedEdge* edges, Count size, unsigned bits,
                            const Vertex* rank, unsigned shift) {
   const Count idx = thread_index();
@@ -17,7 +18,8 @@ __global__ void pack_lower(const PackedEdge* input, PackedEdge* edges, Count siz
     c = min(x, y);
     r = max(x, y);
   }
-  edges[idx] = (PackedEdge{c & ~31u} << bits) | (PackedEdge{r} << 5) | (c & 31);
+  constexpr Vertex lanes = (1u << lane_bits) - 1;
+  edges[idx] = (PackedEdge{c & ~lanes} << bits) | (PackedEdge{r} << lane_bits) | (c & lanes);
 }
 
 struct LowerKey {
@@ -123,12 +125,14 @@ auto compress_lower(const PackedEdge* edges, Count size, unsigned bits,
                        thrust::make_transform_iterator(edges, LaneMask{}), size, Or_Custom{}, keys, masks);
 }
 
+template <unsigned width = 32>
 Count* lower_offsets(const GlobalIndex* keys, Vertex* rows, Count size, Vertex n) {
+  const Count groups = (n - 1) / width + 1;
   Count* offsets;
-  device_alloc(&offsets, (n / 32 + 1) * sizeof(Count));
-  cudaMemset(offsets, 0, (n / 32 + 1) * sizeof(Count));
+  device_alloc(&offsets, (groups + 1) * sizeof(Count));
+  cudaMemset(offsets, 0, (groups + 1) * sizeof(Count));
   unpack_lower<<<blocks(size, 256), 256>>>(keys, rows, offsets + 1, size);
-  fill_empty_groups(offsets + 1, n / 32);
+  fill_empty_groups(offsets + 1, groups);
   return offsets;
 }
 
@@ -162,11 +166,19 @@ __device__ bool direct_column(Vertex j, Count span, Vertex n) {
   return 2 * span >= n - (j << 5);
 }
 
-template <bool degree_ranked>
+// A direct directory entry holds either a 32-bit mask or a one-based
+// position in the wide mask array. Zero always denotes an absent row.
+template <bool positions>
+__device__ Mask directory_value(const Mask* masks, Count p) {
+  if constexpr (positions) return p + 1;
+  else return masks[p];
+}
+
+template <bool degree_ranked, bool positions = false>
 __device__ void index_entry(const Mask* mask_l, uint2* directory, Count idx_l, Vertex j,
                             Vertex k, Count start, Count end, Vertex n) {
   if (degree_ranked && direct_column(j, end - start, n)) {
-    reinterpret_cast<Mask*>(directory + start)[k - (j << 5)] = mask_l[idx_l];
+    reinterpret_cast<Mask*>(directory + start)[k - (j << 5)] = directory_value<positions>(mask_l, idx_l);
     return;
   }
   const Count b = bucket<degree_ranked>(k, j, start, end, n).index;
@@ -185,7 +197,7 @@ __device__ void index_entry(const Mask* mask_l, uint2* directory, Count idx_l, V
   }
 }
 
-template <bool degree_ranked>
+template <bool degree_ranked, unsigned words = 1>
 __global__ void index_lower(const Mask* mask_l, const GlobalIndex* idxs_l, const Count* set_ptr_l,
                             uint2* directory, Count size, Vertex n) {
   const Count idx_l = thread_index();
@@ -194,7 +206,8 @@ __global__ void index_lower(const Mask* mask_l, const GlobalIndex* idxs_l, const
   const Vertex j = key >> 32;
   const Vertex k = static_cast<Vertex>(key);
   const Count start = set_ptr_l[j], end = set_ptr_l[j + 1];
-  index_entry<degree_ranked>(mask_l, directory, idx_l, j, k, start, end, n);
+  // Bucket ranges and presence bits stay in units of 32 vertices.
+  index_entry<degree_ranked, (words > 1)>(mask_l, directory, idx_l, j * words, k, start, end, n);
 }
 
 // One warp per column can recover j from the offsets. This lets us reuse
@@ -208,6 +221,7 @@ __global__ void index_columns(const Mask* mask_l, const Vertex* rows_l, const Co
     index_entry<true>(mask_l, directory, p, j, rows_l[p], start, end, n);
 }
 
+template <bool positions = false>
 __device__ Mask lookup_lower(Vertex k, Count start, Count end, const Vertex* rows_l, const Mask* mask_l) {
   if (start == end) return 0;
   // Narrow the sorted range, then verify the exact row even for a one-entry bucket.
@@ -216,10 +230,10 @@ __device__ Mask lookup_lower(Vertex k, Count start, Count end, const Vertex* row
     const Count mid = idx_l + span / 2;
     if (mid < end && rows_l[mid] <= k) idx_l = mid;
   }
-  return rows_l[idx_l] == k ? mask_l[idx_l] : 0;
+  return rows_l[idx_l] == k ? directory_value<positions>(mask_l, idx_l) : 0;
 }
 
-template <bool degree_ranked>
+template <bool degree_ranked, bool positions = false>
 __device__ __forceinline__ Mask indexed_lower(Vertex k, Vertex j, Count start, Count end,
                                                const Vertex* rows_l, const Mask* mask_l,
                                                const uint2* directory, Vertex n) {
@@ -233,18 +247,18 @@ __device__ __forceinline__ Mask indexed_lower(Vertex k, Vertex j, Count start, C
     if (hit.y & bit) {
       if (b.exact) {
         // Count present rows from this bit through bit 31, inclusive.
-        slice_l = mask_l[hit.x - __popc(hit.y & (0u - bit))];
+        slice_l = directory_value<positions>(mask_l, hit.x - __popc(hit.y & (0u - bit)));
       } else {
         // Sparse bits can alias. Check the row and bound the linear walk.
         Count idx_l = hit.x - 1;
         while (idx_l > start && rows_l[idx_l] > k) {
           if (hit.x - idx_l == 16) {
-            slice_l = lookup_lower(k, start, idx_l, rows_l, mask_l);
+            slice_l = lookup_lower<positions>(k, start, idx_l, rows_l, mask_l);
             break;
           }
           --idx_l;
         }
-        if (rows_l[idx_l] == k) slice_l = mask_l[idx_l];
+        if (rows_l[idx_l] == k) slice_l = directory_value<positions>(mask_l, idx_l);
       }
     }
   }
